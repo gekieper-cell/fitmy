@@ -35,7 +35,8 @@ icons/                  192, 512 y apple-touch-icon 180 (fondo opaco, sin transp
 api/_lib.mjs            Compartido por las funciones: origen, límites (Redis), saneamiento, llamada a Claude
 api/analyze.mjs         Función: foto/texto → estimación de comida (Claude)
 api/food.mjs            Función: código de barras → producto de Open Food Facts (proxy, sin clave)
-api/plan.mjs            Función: meta del día → plan de comidas + lista de compras (Claude)
+api/plan.mjs            Función: meta del día → plan de comidas + lista de compras; modo 'heladera': foto/lista + lo que queda hoy → 3 opciones para una comida (Claude)
+api/body.mjs            Función: captura de la balanza (1–6 tiras) → composición corporal (Claude). No guarda la imagen.
 vercel.json             Cabeceras de seguridad, maxDuration 60 s para la función
 scripts/dev.mjs         Servidor local que emula Vercel (+ mocks de Claude y Redis)
 scripts/test-api.mjs    Pruebas de humo de la API
@@ -94,7 +95,7 @@ Las tres funciones usan `api/_lib.mjs` (Vercel no publica como función los arch
 
 **Variables de entorno**:
 - **Obligatoria**: `ANTHROPIC_API_KEY`.
-- **Opcionales**: `ANTHROPIC_MODEL`, `ALLOWED_ORIGINS`, `UPSTASH_REDIS_REST_URL` y `UPSTASH_REDIS_REST_TOKEN` (o `KV_REST_API_URL` y `KV_REST_API_TOKEN`), `RATE_LIMIT_REQUIRED`, `LIMIT_IP_10MIN`, `LIMIT_IP_DAY`, `LIMIT_GLOBAL_DAY`, `LIMIT_FOOD_IP_10MIN`, `LIMIT_FOOD_IP_DAY`, `LIMIT_FOOD_GLOBAL_DAY`, `LIMIT_PLAN_IP_10MIN`, `LIMIT_PLAN_IP_DAY`, `LIMIT_PLAN_GLOBAL_DAY`, `IP_HASH_SALT`.
+- **Opcionales**: `ANTHROPIC_MODEL`, `ALLOWED_ORIGINS`, `UPSTASH_REDIS_REST_URL` y `UPSTASH_REDIS_REST_TOKEN` (o `KV_REST_API_URL` y `KV_REST_API_TOKEN`), `RATE_LIMIT_REQUIRED`, `LIMIT_IP_10MIN`, `LIMIT_IP_DAY`, `LIMIT_GLOBAL_DAY`, `LIMIT_FOOD_IP_10MIN`, `LIMIT_FOOD_IP_DAY`, `LIMIT_FOOD_GLOBAL_DAY`, `LIMIT_PLAN_IP_10MIN`, `LIMIT_PLAN_IP_DAY`, `LIMIT_PLAN_GLOBAL_DAY`, `LIMIT_BODY_IP_10MIN`, `LIMIT_BODY_IP_DAY`, `LIMIT_BODY_GLOBAL_DAY`, `LIMIT_COCINA_IP_10MIN`, `LIMIT_COCINA_IP_DAY`, `LIMIT_COCINA_GLOBAL_DAY`, `IP_HASH_SALT`.
 - **Solo para pruebas**: `ANTHROPIC_API_URL` y `OFF_API_URL`. No configurarlas en producción.
 
 ## Desarrollo y pruebas

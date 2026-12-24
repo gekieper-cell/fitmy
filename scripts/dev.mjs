@@ -21,7 +21,7 @@ if (MOCK) {
 }
 // file:// URL needed on Windows
 const load = (name) => import(pathToFileURL(path.join(ROOT, 'api', `${name}.mjs`)).href);
-const API = { analyze: await load('analyze'), food: await load('food'), plan: await load('plan') };
+const API = { analyze: await load('analyze'), food: await load('food'), plan: await load('plan'), body: await load('body') };
 
 const MOCK_PLAN = {
   comidas: [
@@ -57,6 +57,12 @@ http.createServer(async (req, res) => {
     }
     if (MOCK && url.pathname === '/__mock/anthropic') {
       const body = JSON.parse((await readBody(req)).toString());
+      if (body.tool_choice?.name === 'registrar_composicion') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ content: [{ type: 'tool_use', name: 'registrar_composicion', input: {
+          fecha: '2026-12-24', peso_kg: 105.5, imc: 33.3, grasa_pct: 31.7, masa_grasa_kg: 33.4, masa_magra_kg: 72.1, masa_muscular_kg: 68.1,
+          agua_pct: 48, masa_osea_kg: 3.9, proteina_pct: 16, grasa_visceral: 18, metabolismo_basal_kcal: 1927, nota: '[MOCK] Lectura simulada.' } }] }));
+      }
       if (body.tool_choice?.name === 'plan_comidas') {
         res.writeHead(200, { 'content-type': 'application/json' });
         return res.end(JSON.stringify({ content: [{ type: 'tool_use', name: 'plan_comidas', input: MOCK_PLAN }] }));
@@ -71,7 +77,7 @@ http.createServer(async (req, res) => {
         confianza: 'media', nota: '[MOCK] Respuesta simulada para desarrollo.' } }] }));
     }
     // ---- Función ----
-    const fn = url.pathname.match(/^\/api\/(analyze|food|plan)$/);
+    const fn = url.pathname.match(/^\/api\/(analyze|food|plan|body)$/);
     if (fn) {
       const api = API[fn[1]];
       const headers = new Headers();

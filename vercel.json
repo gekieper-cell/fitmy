@@ -3,7 +3,8 @@
   "functions": {
     "api/analyze.mjs": { "maxDuration": 60 },
     "api/plan.mjs": { "maxDuration": 60 },
-    "api/food.mjs": { "maxDuration": 15 }
+    "api/food.mjs": { "maxDuration": 15 },
+    "api/body.mjs": { "maxDuration": 60 }
   },
   "headers": [
     {

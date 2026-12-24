@@ -18,6 +18,7 @@ function png(w, h) {
 
 const F = `${BASE}/api/food`;
 const P = `${BASE}/api/plan`;
+const B = `${BASE}/api/body`;
 const SAME = { 'Sec-Fetch-Site': 'same-origin' };
 const META = { kcal: 1900, p: 130, c: 200, f: 60, comidas: 3 };
 
@@ -45,7 +46,21 @@ const cases = [
   ['plan: meta inválida → 400', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ ...META, kcal: 100 }) }, 400, P],
   ['plan: comidas inválidas → 400', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ ...META, comidas: 9 }) }, 400, P],
   ['plan: kcal como texto → 400', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ ...META, kcal: '1900' }) }, 400, P],
-  ['plan: cuerpo enorme → 413', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ ...META, preferencias: 'x'.repeat(5000) }) }, 413, P],
+  ['plan: cuerpo enorme → 413', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ ...META, preferencias: 'x'.repeat(4.5 * 1024 * 1024) }) }, 413, P],
+  // Captura de balanza
+  ['body: GET → 405', { method: 'GET' }, 405, B],
+  ['body: origen ajeno → 403', { method: 'POST', headers: { ...J, Origin: 'https://evil.example' }, body: JSON.stringify({ images: [png(64, 64).toString('base64')] }) }, 403, B],
+  ['body: sin imágenes → 400', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ images: [] }) }, 400, B],
+  ['body: 7 imágenes → 400', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ images: Array(7).fill(png(40, 40).toString('base64')) }) }, 400, B],
+  ['body: texto como imagen → 415', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ images: [Buffer.from('<script>x</script>' + 'A'.repeat(100)).toString('base64')] }) }, 415, B],
+  ['body: OK → 200', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ images: [png(64, 64).toString('base64'), png(64, 64).toString('base64')] }) }, 200, B],
+  ['heladera: sin foto ni lista → 400', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ modo: 'heladera', kcal: 700, p: 50, c: 60, f: 25, momento: 'cena' }) }, 400, P],
+  ['heladera: momento inválido → 400', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ modo: 'heladera', kcal: 700, p: 50, c: 60, f: 25, momento: 'x', disponibles: 'huevos, arroz' }) }, 400, P],
+  ['heladera: pocas kcal → 400', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ modo: 'heladera', kcal: 40, p: 5, c: 5, f: 2, momento: 'cena', disponibles: 'huevos' }) }, 400, P],
+  ['heladera: foto falsa → 415', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ modo: 'heladera', kcal: 700, p: 50, c: 60, f: 25, momento: 'cena', image: Buffer.from('<?php ?>' + 'A'.repeat(99)).toString('base64') }) }, 415, P],
+  ['heladera: lista OK → 200', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ modo: 'heladera', kcal: 700, p: 50, c: 60, f: 25, momento: 'cena', disponibles: 'huevos, arroz, atún, tomate' }) }, 200, P],
+  ['heladera: foto OK → 200', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ modo: 'heladera', kcal: 700, p: 50, c: 60, f: 25, momento: 'cena', image: png(64, 64).toString('base64') }) }, 200, P],
+  ['plan: modo inválido → 400', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ ...META, modo: 'x' }) }, 400, P],
   ['plan: OK → 200', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ ...META, preferencias: 'sin lactosa' }) }, 200, P],
 ];
 

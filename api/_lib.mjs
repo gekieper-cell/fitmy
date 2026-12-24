@@ -52,6 +52,59 @@ export async function readJson(request, maxBytes) {
   return { input };
 }
 
+/* ---------------- Validación de imagen por contenido ---------------- */
+export function sniffImage(buf) {
+  if (buf.length < 16) return null;
+  // JPEG
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    let i = 2;
+    while (i + 9 < buf.length) {
+      if (buf[i] !== 0xff) { i++; continue; }
+      const marker = buf[i + 1];
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { i += 2; continue; }
+      const len = buf.readUInt16BE(i + 2);
+      // SOF0..SOF15 salvo DHT(C4), JPG(C8), DAC(CC)
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+        return { type: 'image/jpeg', h: buf.readUInt16BE(i + 5), w: buf.readUInt16BE(i + 7) };
+      }
+      if (len < 2) return null;
+      i += 2 + len;
+    }
+    return null;
+  }
+  // PNG
+  if (buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) && buf.toString('ascii', 12, 16) === 'IHDR') {
+    return { type: 'image/png', w: buf.readUInt32BE(16), h: buf.readUInt32BE(20) };
+  }
+  // WEBP
+  if (buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP' && buf.length >= 30) {
+    const chunk = buf.toString('ascii', 12, 16);
+    if (chunk === 'VP8X') return { type: 'image/webp', w: 1 + buf.readUIntLE(24, 3), h: 1 + buf.readUIntLE(27, 3) };
+    if (chunk === 'VP8 ') return { type: 'image/webp', w: buf.readUInt16LE(26) & 0x3fff, h: buf.readUInt16LE(28) & 0x3fff };
+    if (chunk === 'VP8L') {
+      const b = buf.readUInt32LE(21);
+      return { type: 'image/webp', w: 1 + (b & 0x3fff), h: 1 + ((b >> 14) & 0x3fff) };
+    }
+  }
+  return null;
+}
+
+/** Valida una imagen en base64 por su contenido (no por el tipo declarado). Devuelve { image: {media_type, data} } o { error: Response }. */
+export function decodeImage(value, maxBytes, maxSide) {
+  if (typeof value !== 'string') return { error: fail(400, 'Imagen inválida.') };
+  let b64 = value;
+  if (b64.startsWith('data:')) b64 = b64.slice(b64.indexOf(',') + 1);
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) return { error: fail(400, 'Imagen inválida.') };
+  const bin = Buffer.from(b64, 'base64');
+  if (!bin.length) return { error: fail(400, 'Imagen inválida.') };
+  if (bin.length > maxBytes) return { error: fail(413, 'La imagen es demasiado grande.') };
+  const info = sniffImage(bin);
+  if (!info) return { error: fail(415, 'Formato de imagen no soportado. Usá JPG, PNG o WEBP.') };
+  if (info.w < 32 || info.h < 32) return { error: fail(400, 'Imagen inválida.') };
+  if (info.w > maxSide || info.h > maxSide) return { error: fail(413, 'La imagen tiene una resolución demasiado alta.') };
+  return { image: { media_type: info.type, data: bin.toString('base64') } }; // re-codificado limpio
+}
+
 /* ---------------- Límites de uso ---------------- */
 const memCounters = new Map(); // respaldo por instancia (no compartido entre instancias)
 function memIncr(key, ttlSec) {

@@ -6,7 +6,8 @@ Esta versión reemplaza el proxy PHP por una **función de Vercel en Node.js** (
 ```
 index.html, css/, js/, icons/, sw.js, manifest.webmanifest  → app estática
 api/analyze.mjs   → función: estima comidas por foto o texto (Claude)
-api/plan.mjs      → función: plan de comidas del día + lista de compras (Claude)
+api/plan.mjs      → función: plan de comidas del día + "¿Qué cocino?" con lo que tenés (Claude)
+api/body.mjs      → función: lee la captura de la balanza (composición corporal) (Claude)
 api/food.mjs      → función: producto por código de barras (Open Food Facts)
 api/_lib.mjs      → código compartido (no es una función)
 vercel.json       → cabeceras de seguridad y duración máxima de la función
@@ -38,6 +39,8 @@ npx vercel@latest --prod       # producción
 | `LIMIT_IP_10MIN` / `LIMIT_IP_DAY` / `LIMIT_GLOBAL_DAY` | No | Análisis de comidas: 15 / 80 / 1000 por defecto |
 | `LIMIT_PLAN_IP_10MIN` / `LIMIT_PLAN_IP_DAY` / `LIMIT_PLAN_GLOBAL_DAY` | No | Planes de comidas con IA: 3 / 10 / 200 por defecto |
 | `LIMIT_FOOD_IP_10MIN` / `LIMIT_FOOD_IP_DAY` / `LIMIT_FOOD_GLOBAL_DAY` | No | Búsquedas por código de barras: 60 / 400 / 5000 por defecto |
+| `LIMIT_BODY_IP_10MIN` / `LIMIT_BODY_IP_DAY` / `LIMIT_BODY_GLOBAL_DAY` | No | Lecturas de capturas de la balanza: 5 / 20 / 300 por defecto |
+| `LIMIT_COCINA_IP_10MIN` / `LIMIT_COCINA_IP_DAY` / `LIMIT_COCINA_GLOBAL_DAY` | No | "¿Qué cocino?": 5 / 20 / 300 por defecto |
 | `IP_HASH_SALT` | No | Cadena aleatoria para el hash de IPs |
 
 Después de cambiar variables hay que **volver a desplegar** (Deployments → ⋯ → Redeploy).
@@ -76,6 +79,12 @@ Una web no puede leer Apple Salud. El puente es un Atajo que copia tu último pe
 
 Acepta textos como `80,4 kg`, `80.4` o `176 lb` (convierte libras a kg). Fuera de 30–300 kg lo rechaza.
 El peso no pasa por el servidor: queda solo en el dispositivo.
+
+## Composición corporal desde la balanza
+
+En **Progreso → Composición corporal → 📷 Captura**, elegí la captura de pantalla de la app de la balanza (Mi Fitness, Zepp Life u otra). La app la corta en tiras para que se lea bien, la IA transcribe los valores y vos los revisás antes de guardar. La captura no se guarda. Si querés, recortá tu nombre antes de subirla.
+
+Con la masa magra cargada, podés activar **Calcular mi meta con la masa magra** (fórmula Katch-McArdle).
 
 ## Actualizar
 Al cambiar archivos de la app, subí `VERSION` en `sw.js` para que los teléfonos descarguen la versión nueva.

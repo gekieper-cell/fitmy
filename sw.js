@@ -1,6 +1,6 @@
 /* Service worker de Bocado: guarda la interfaz para abrirla rápido y sin conexión.
  * Nunca guarda en caché las llamadas a la API ni las fotos. */
-const VERSION = 'bocado-v1.3.0';
+const VERSION = 'bocado-v1.4.0';
 const SHELL = [
   './',
   'index.html',

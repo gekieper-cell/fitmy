@@ -10,6 +10,7 @@
     apiUrl: 'api/analyze',
     foodUrl: 'api/food',
     planUrl: 'api/plan',
+    bodyUrl: 'api/body',
     storageKey: 'bocado.v1',
     maxImageSide: 1280,
     jpegQuality: 0.82,
@@ -34,6 +35,20 @@
     { id: 'bajar', label: 'Bajar' },
     { id: 'mantener', label: 'Mantener' },
     { id: 'subir', label: 'Subir' },
+  ];
+  // Composición corporal: clave local, campo de api/body, etiqueta, unidad, rango válido
+  const BODY = [
+    { k: 'kg', api: 'peso_kg', label: 'Peso', unit: 'kg', lo: 30, hi: 300 },
+    { k: 'fat', api: 'grasa_pct', label: 'Grasa corporal', unit: '%', lo: 2, hi: 75 },
+    { k: 'fatKg', api: 'masa_grasa_kg', label: 'Masa grasa', unit: 'kg', lo: 1, hi: 200 },
+    { k: 'lean', api: 'masa_magra_kg', label: 'Masa magra (sin grasa)', unit: 'kg', lo: 20, hi: 200 },
+    { k: 'muscle', api: 'masa_muscular_kg', label: 'Masa muscular', unit: 'kg', lo: 10, hi: 150 },
+    { k: 'water', api: 'agua_pct', label: 'Agua corporal', unit: '%', lo: 20, hi: 80 },
+    { k: 'bone', api: 'masa_osea_kg', label: 'Masa ósea', unit: 'kg', lo: 0.5, hi: 10 },
+    { k: 'protein', api: 'proteina_pct', label: 'Proteína', unit: '%', lo: 5, hi: 40 },
+    { k: 'visceral', api: 'grasa_visceral', label: 'Grasa visceral', unit: '', lo: 1, hi: 60 },
+    { k: 'bmi', api: 'imc', label: 'IMC', unit: '', lo: 10, hi: 80 },
+    { k: 'bmr', api: 'metabolismo_basal_kcal', label: 'Metabolismo basal', unit: 'kcal', lo: 600, hi: 5000 },
   ];
 
   /* ---------------- Utilidades ---------------- */
@@ -106,7 +121,7 @@
 
   /* ---------------- Estado y almacenamiento ---------------- */
   let storageOk = true;
-  const emptyState = () => ({ v: 1, profile: null, targets: null, days: {}, recents: [], weights: [], water: {}, fast: { start: null, goal: 16, log: [] }, plan: null });
+  const emptyState = () => ({ v: 1, profile: null, targets: null, days: {}, recents: [], weights: [], water: {}, fast: { start: null, goal: 16, log: [] }, plan: null, body: [] });
   const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
   function load() {
     try {
@@ -157,6 +172,8 @@
         weight: num(p.weight, 30, 300),
         activity: ACTIVITY.some((a) => a.id === p.activity) ? p.activity : 'ligero',
         goal: GOALS.some((g) => g.id === p.goal) ? p.goal : 'mantener',
+        lean: num(p.lean, 0, 200) >= 20 ? Math.round(num(p.lean, 20, 200) * 10) / 10 : null,
+        useLean: !!p.useLean,
       };
     }
     if (s.targets && typeof s.targets === 'object') {
@@ -202,6 +219,16 @@
         shopping: (Array.isArray(pl.shopping) ? pl.shopping : []).slice(0, 40).filter((x) => x && typeof x.t === 'string').map((x) => ({ t: x.t.slice(0, 80), done: !!x.done })),
       };
     }
+    if (Array.isArray(s.body)) {
+      const byDay = new Map();
+      for (const e of s.body) {
+        if (!e || !DAY_RE.test(e.d)) continue;
+        const clean = { d: e.d };
+        for (const f of BODY) { const v = parseFloat(e[f.k]); if (Number.isFinite(v) && v >= f.lo && v <= f.hi) clean[f.k] = Math.round(v * 10) / 10; }
+        if (Object.keys(clean).length > 1) byDay.set(e.d, clean);
+      }
+      out.body = [...byDay.values()].sort((a, b) => (a.d < b.d ? -1 : 1)).slice(-730);
+    }
     // Datos de antes de v1.3 (sin historial): el peso del perfil es el actual, así un peso con fecha vieja no lo pisa.
     if (out.profile && !Array.isArray(s.weights)) out.weights = [{ d: todayKey(), kg: out.profile.weight }];
     if (out.profile && !out.targets) out.targets = calcTargets(out.profile);
@@ -215,7 +242,8 @@
   /** Mifflin-St Jeor × actividad, con déficit/superávit moderado y pisos de seguridad. */
   function calcTargets(p) {
     const sexAdj = p.sex === 'm' ? 5 : p.sex === 'f' ? -161 : -78;
-    const bmr = 10 * p.weight + 6.25 * p.height - 5 * p.age + sexAdj;
+    // Con masa magra de la balanza y la opción activada: Katch-McArdle (no depende del sexo ni de la edad).
+    const bmr = p.useLean && p.lean ? 370 + 21.6 * p.lean : 10 * p.weight + 6.25 * p.height - 5 * p.age + sexAdj;
     const tdee = bmr * (ACTIVITY.find((a) => a.id === p.activity) || ACTIVITY[1]).f;
     let kcal = tdee;
     if (p.goal === 'bajar') kcal = tdee - Math.min(500, tdee * 0.2);
@@ -505,30 +533,62 @@
   }
 
   /* ---------- Imagen: reducir y comprimir antes de enviar ---------- */
-  async function fileToJpegBase64(file) {
+  async function loadImage(file) {
     if (!/^image\//.test(file.type || 'image/')) throw new Error('El archivo no es una imagen.');
     if (file.size > 30 * 1024 * 1024) throw new Error('La imagen es demasiado grande.');
     const url = URL.createObjectURL(file);
     try {
-      const img = await new Promise((resolve, reject) => {
+      return await new Promise((resolve, reject) => {
         const i = new Image();
         i.onload = () => resolve(i);
         i.onerror = () => reject(new Error('No se pudo leer la imagen.'));
         i.src = url;
       });
-      const scale = Math.min(1, CONFIG.maxImageSide / Math.max(img.naturalWidth, img.naturalHeight));
-      const w = Math.max(1, Math.round(img.naturalWidth * scale));
-      const hgt = Math.max(1, Math.round(img.naturalHeight * scale));
-      const canvas = document.createElement('canvas');
-      canvas.width = w; canvas.height = hgt;
-      const ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, hgt);
-      ctx.drawImage(img, 0, 0, w, hgt); // también descarta metadatos EXIF (ubicación GPS, etc.)
-      const dataUrl = canvas.toDataURL('image/jpeg', CONFIG.jpegQuality);
-      return { base64: dataUrl.split(',')[1], preview: dataUrl };
     } finally {
       URL.revokeObjectURL(url);
     }
+  }
+
+  /**
+   * Corta una captura larga en tiras de hasta 1080×1400 px (con 80 px de solapamiento) para que la IA lea el texto:
+   * la API de Claude achica las imágenes grandes y una captura entera quedaría ilegible. Máximo `maxTiles` tiras.
+   * Al redibujar en canvas se descartan los metadatos EXIF.
+   */
+  async function imageToTiles(file, maxTiles = 6) {
+    const img = await loadImage(file);
+    const TILE = 1400, OVERLAP = 80;
+    let scale = Math.min(1, 1080 / img.naturalWidth);
+    let H = img.naturalHeight * scale;
+    const need = Math.ceil((H - OVERLAP) / (TILE - OVERLAP));
+    if (need > maxTiles) { scale *= (maxTiles * (TILE - OVERLAP) + OVERLAP) / H; H = img.naturalHeight * scale; }
+    const W = Math.max(1, Math.round(img.naturalWidth * scale));
+    const tiles = [];
+    for (let y = 0; y < H && tiles.length < maxTiles; y += TILE - OVERLAP) {
+      const th = Math.round(Math.min(TILE, H - y));
+      if (th < 32) break;
+      const canvas = document.createElement('canvas');
+      canvas.width = W; canvas.height = th;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, th);
+      ctx.drawImage(img, 0, y / scale, img.naturalWidth, th / scale, 0, 0, W, th);
+      tiles.push(canvas.toDataURL('image/jpeg', 0.85).split(',')[1]);
+      if (y + th >= H) break;
+    }
+    return tiles;
+  }
+
+  async function fileToJpegBase64(file) {
+    const img = await loadImage(file);
+    const scale = Math.min(1, CONFIG.maxImageSide / Math.max(img.naturalWidth, img.naturalHeight));
+    const w = Math.max(1, Math.round(img.naturalWidth * scale));
+    const hgt = Math.max(1, Math.round(img.naturalHeight * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = hgt;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, hgt);
+    ctx.drawImage(img, 0, 0, w, hgt); // también descarta metadatos EXIF (ubicación GPS, etc.)
+    const dataUrl = canvas.toDataURL('image/jpeg', CONFIG.jpegQuality);
+    return { base64: dataUrl.split(',')[1], preview: dataUrl };
   }
 
   async function analyzePhoto(file, mealId, hint) {
@@ -757,13 +817,14 @@
   }
 
   /* ---------------- Progreso ---------------- */
-  function weightChart(ws) {
+  /** Línea de evolución en el tiempo. points: [{ d: 'AAAA-MM-DD', v }] ordenados por fecha. */
+  function lineChart(points, unit) {
     const W = 320, H = 140, P = 12;
-    const t0 = parseKey(ws[0].d).getTime(), span = Math.max(1, parseKey(ws[ws.length - 1].d).getTime() - t0);
-    const kgs = ws.map((w) => w.kg);
-    const lo = Math.min(...kgs) - 0.5, hi = Math.max(...kgs) + 0.5;
-    const pts = ws.map((w) => [P + ((parseKey(w.d).getTime() - t0) / span) * (W - 2 * P), P + ((hi - w.kg) / (hi - lo)) * (H - 2 * P)]);
-    const el = svg('svg', { viewBox: `0 0 ${W} ${H}`, class: 'wchart', role: 'img', 'aria-label': `Peso: de ${fmtKg(kgs[0])} a ${fmtKg(kgs[kgs.length - 1])} kg` });
+    const t0 = parseKey(points[0].d).getTime(), span = Math.max(1, parseKey(points[points.length - 1].d).getTime() - t0);
+    const vals = points.map((x) => x.v);
+    const lo = Math.min(...vals) - 0.5, hi = Math.max(...vals) + 0.5;
+    const pts = points.map((x) => [P + ((parseKey(x.d).getTime() - t0) / span) * (W - 2 * P), P + ((hi - x.v) / (hi - lo)) * (H - 2 * P)]);
+    const el = svg('svg', { viewBox: `0 0 ${W} ${H}`, class: 'wchart', role: 'img', 'aria-label': `Evolución: de ${fmtKg(vals[0])} a ${fmtKg(vals[vals.length - 1])} ${unit}` });
     el.append(svg('polyline', { class: 'line', points: pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' '), fill: 'none', 'stroke-width': 2.5, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
     for (const [x, y] of pts) el.append(svg('circle', { class: 'pt', cx: x.toFixed(1), cy: y.toFixed(1), r: 3 }));
     return el;
@@ -793,7 +854,8 @@
         h('div', { class: 'meal-head' },
           h('div', null, h('h3', { text: 'Peso' }), h('div', { class: 'small muted', text: weightSub })),
           h('button', { class: 'add-btn', onclick: () => openWeightSheet() }, '+ Peso')),
-        ws.length > 1 ? weightChart(ws) : h('p', { class: 'small muted', text: ws.length ? 'Cargá otro peso para ver la evolución.' : 'Pesate siempre en las mismas condiciones (por ejemplo, a la mañana) para comparar mejor.' })),
+        ws.length > 1 ? lineChart(ws.map((w) => ({ d: w.d, v: w.kg })), 'kg') : h('p', { class: 'small muted', text: ws.length ? 'Cargá otro peso para ver la evolución.' : 'Pesate siempre en las mismas condiciones (por ejemplo, a la mañana) para comparar mejor.' })),
+      renderBodyCard(),
       h('section', { class: 'card', 'aria-label': 'Calorías de la semana' },
         h('h3', { text: 'Calorías de la semana' }),
         h('div', { class: 'small muted', text: logged.length ? `Promedio ${fmt(avg)} kcal por día registrado (${logged.length} de 7) · meta ${fmt(tg.kcal)}` : 'Sin registros en los últimos 7 días.' }),
@@ -830,6 +892,18 @@
 
   /* ---------------- Plan de comidas con IA ---------------- */
   const mealOf = (id) => MEALS.find((m) => m.id === id) || MEALS[MEALS.length - 1];
+  function planMealCard(m) {
+    return h('section', { class: 'card', 'aria-label': m.name },
+      h('div', { class: 'meal-head' },
+        h('div', { class: 'meal-title' }, h('span', { class: 'meal-icon', 'aria-hidden': 'true', text: mealOf(m.meal).icon }),
+          h('div', null, h('h3', { text: m.name }), h('div', { class: 'small muted', text: `${mealOf(m.meal).label} · ${fmt(m.kcal)} kcal · P ${fmt(m.p)} · C ${fmt(m.c)} · G ${fmt(m.f)}` }))),
+        h('button', { class: 'add-btn', 'aria-label': `Agregar ${m.name} al diario de hoy`, onclick: () => {
+          addItems(todayKey(), [{ ...m, portion: '1 porción', src: 'plan' }]);
+          toast(`${m.name}: agregado al diario de hoy`);
+        } }, '+ Diario')),
+      m.ingredients.length ? h('ul', { class: 'ing' }, m.ingredients.map((i) => h('li', { text: i }))) : null,
+      m.steps ? h('p', { class: 'small muted', style: { marginBottom: 0 }, text: m.steps }) : null);
+  }
   function renderPlan() {
     const pl = state.plan, tg = state.targets;
     const opts = { n: pl ? pl.n : 4, prefs: pl ? pl.prefs : '' };
@@ -851,16 +925,7 @@
       view = [
         h('div', { class: 'section-lbl', text: pl.d === todayKey() ? 'Plan de hoy' : `Plan del ${dateLabel(pl.d).toLowerCase()}` }),
         pl.note ? h('div', { class: 'note', text: pl.note }) : null,
-        pl.meals.map((m) => h('section', { class: 'card', 'aria-label': m.name },
-          h('div', { class: 'meal-head' },
-            h('div', { class: 'meal-title' }, h('span', { class: 'meal-icon', 'aria-hidden': 'true', text: mealOf(m.meal).icon }),
-              h('div', null, h('h3', { text: m.name }), h('div', { class: 'small muted', text: `${mealOf(m.meal).label} · ${fmt(m.kcal)} kcal · P ${fmt(m.p)} · C ${fmt(m.c)} · G ${fmt(m.f)}` }))),
-            h('button', { class: 'add-btn', 'aria-label': `Agregar ${m.name} al diario de hoy`, onclick: () => {
-              addItems(todayKey(), [{ ...m, portion: '1 porción del plan', src: 'plan' }]);
-              toast(`${m.name}: agregado al diario de hoy`);
-            } }, '+ Diario')),
-          m.ingredients.length ? h('ul', { class: 'ing' }, m.ingredients.map((i) => h('li', { text: i }))) : null,
-          m.steps ? h('p', { class: 'small muted', style: { marginBottom: 0 }, text: m.steps }) : null)),
+        pl.meals.map(planMealCard),
         h('p', { class: 'small muted center', text: `Total del plan: ${fmt(t.kcal)} kcal · P ${fmt(t.p)} · C ${fmt(t.c)} · G ${fmt(t.f)} g` }),
         pl.shopping.length ? h('section', { class: 'card', 'aria-label': 'Lista de compras' },
           h('h3', { text: 'Lista de compras' }),
@@ -870,7 +935,7 @@
         h('p', { class: 'small muted center', text: 'Plan orientativo generado por IA. Revisá los ingredientes si tenés alergias o intolerancias.' }),
       ];
     }
-    return h('main', { class: 'screen' }, h('header', { class: 'topbar' }, h('h1', { text: 'Plan de comidas' })), form, view);
+    return h('main', { class: 'screen' }, h('header', { class: 'topbar' }, h('h1', { text: 'Plan de comidas' })), renderFridge(), h('div', { class: 'section-lbl', text: 'Plan del día completo' }), form, view);
   }
 
   async function generatePlan(opts) {
@@ -978,6 +1043,214 @@
     }
   }
 
+  /* ---------------- Composición corporal (balanza) ---------------- */
+  const fmt1 = (n) => (Math.round(n * 10) / 10).toLocaleString('es-AR');
+  /** Copia al perfil la masa magra de la última medición y recalcula la meta si corresponde. */
+  function syncLean() {
+    const last = [...state.body].reverse().find((e) => e.lean);
+    const lean = last ? last.lean : null;
+    if (state.profile.lean === lean) return;
+    state.profile = { ...state.profile, lean, useLean: lean ? state.profile.useLean : false };
+    if (!state.targets.manual) state.targets = calcTargets(state.profile);
+  }
+
+  function renderBodyCard() {
+    const list = state.body;
+    const last = list[list.length - 1], prev = list[list.length - 2];
+    const p = state.profile;
+    const fileIn = h('input', { type: 'file', accept: 'image/*', 'aria-label': 'Importar captura de la balanza',
+      onchange: (e) => { const f = e.target.files && e.target.files[0]; if (f) importBodyScreenshot(f); } });
+    const grid = last
+      ? h('div', { class: 'body-grid' }, BODY.filter((f) => last[f.k] != null).map((f) => {
+        const d = prev && prev[f.k] != null ? Math.round((last[f.k] - prev[f.k]) * 10) / 10 : 0;
+        return h('div', { class: 'body-cell' },
+          h('b', { text: `${fmt1(last[f.k])}${f.unit ? ' ' + f.unit : ''}` }),
+          h('span', { class: 'small muted', text: f.label + (d ? ` (${d > 0 ? '+' : ''}${fmt1(d)})` : '') }));
+      }))
+      : h('p', { class: 'small muted', text: 'Importá una captura de la app de tu balanza (Mi Fitness, Zepp Life u otra): la IA lee los valores y vos los revisás antes de guardar.' });
+    const fatPts = list.filter((e) => e.fat).map((e) => ({ d: e.d, v: e.fat }));
+    const leanRow = p.lean ? h('label', { class: 'toggle-row' },
+      h('input', { type: 'checkbox', checked: p.useLean, onchange: (e) => {
+        state.profile = { ...p, useLean: e.target.checked };
+        if (!state.targets.manual) state.targets = calcTargets(state.profile);
+        save(); render(); toast(`Meta diaria: ${fmt(state.targets.kcal)} kcal`);
+      } }),
+      h('span', null, h('b', { text: 'Calcular mi meta con la masa magra' }),
+        h('div', { class: 'small muted', text: `Fórmula Katch-McArdle: ${fmt(370 + 21.6 * p.lean)} kcal en reposo con ${fmt1(p.lean)} kg de masa magra.` }))) : null;
+    return h('section', { class: 'card', 'aria-label': 'Composición corporal' },
+      h('div', { class: 'meal-head' },
+        h('div', null, h('h3', { text: 'Composición corporal' }),
+          h('div', { class: 'small muted', text: last ? `Última medición: ${dateLabel(last.d).toLowerCase()}` : 'Sin mediciones' })),
+        h('div', { class: 'mini-btns' },
+          h('label', { class: 'add-btn file-btn' }, '📷 Captura', fileIn),
+          h('button', { class: 'add-btn', 'aria-label': 'Cargar medición a mano', onclick: () => openBodyReview({}, null) }, '✏️'))),
+      grid,
+      fatPts.length > 1 ? h('div', null, h('div', { class: 'small muted', style: { marginTop: '12px' }, text: 'Grasa corporal (%)' }), lineChart(fatPts, '%')) : null,
+      leanRow,
+      list.length > 1 ? h('ul', { class: 'items' }, list.slice(-5).reverse().map((e) => h('li', null,
+        h('button', { class: 'item', onclick: () => openBodyReview(e, e) },
+          h('div', { class: 'grow' }, h('div', { class: 'nm', text: dateLabel(e.d) }),
+            h('div', { class: 'meta', text: BODY.filter((f) => e[f.k] != null).slice(0, 3).map((f) => `${f.label} ${fmt1(e[f.k])}${f.unit === '%' ? '%' : ''}`).join(' · ') })))))) : null,
+      last ? h('button', { class: 'btn ghost', type: 'button', onclick: () => openBodyReview(last, last) }, 'Editar última medición') : null,
+      h('p', { class: 'small muted', style: { marginBottom: 0 }, text: 'La captura se envía a la IA solo para leer los números y no se guarda. Si querés, recortá tu nombre antes. Los valores de bioimpedancia son estimaciones: miralos como tendencia.' }));
+  }
+
+  function openBodyReview(values, existing, note) {
+    const v = {};
+    for (const f of BODY) v[f.k] = values[f.k] != null ? String(values[f.k]).replace('.', ',') : '';
+    const st = { day: existing ? existing.d : (DAY_RE.test(values.d || '') && values.d <= todayKey() ? values.d : todayKey()), useWeight: true };
+    const fields = BODY.map((f) => h('label', { class: 'field' }, h('span', { class: 'mini-lbl', text: f.label + (f.unit ? ` (${f.unit})` : '') }),
+      h('input', { class: 'input', inputmode: 'decimal', value: v[f.k], placeholder: '—', 'aria-label': f.label, oninput: (e) => { v[f.k] = e.target.value; } })));
+    openSheet(existing ? 'Editar medición' : 'Revisá la medición', h('div', null,
+      note ? h('div', { class: 'note', text: note }) : null,
+      h('label', { class: 'field' }, h('span', { text: 'Fecha' }),
+        h('input', { class: 'input', type: 'date', value: st.day, max: todayKey(), disabled: !!existing, 'aria-label': 'Fecha de la medición', oninput: (e) => { st.day = e.target.value; } })),
+      h('div', { class: 'grid2' }, fields),
+      existing ? null : h('label', { class: 'toggle-row' },
+        h('input', { type: 'checkbox', checked: true, onchange: (e) => { st.useWeight = e.target.checked; } }),
+        h('span', { text: 'Guardar también el peso en mi historial de peso' })),
+      h('div', { class: 'stack', style: { marginTop: '12px' } },
+        h('button', { class: 'btn primary', onclick: () => {
+          if (!DAY_RE.test(st.day) || st.day > todayKey()) { toast('Elegí una fecha válida.'); return; }
+          const raw = { d: st.day };
+          for (const f of BODY) if (v[f.k].trim()) raw[f.k] = v[f.k].replace(',', '.');
+          const entry = sanitizeState({ body: [raw] }).body[0];
+          if (!entry) { toast('Cargá al menos un valor válido.'); return; }
+          const dropped = Object.keys(raw).length - Object.keys(entry).length;
+          state.body = [...state.body.filter((e) => e.d !== entry.d), entry].sort((a, b) => (a.d < b.d ? -1 : 1)).slice(-730);
+          if (!existing && st.useWeight && entry.kg) recordWeight(entry.kg, entry.d);
+          syncLean(); save(); closeSheet();
+          toast(dropped ? `Medición guardada (${dropped} valor${dropped > 1 ? 'es' : ''} fuera de rango no se guardó)` : 'Medición guardada');
+        } }, 'Guardar'),
+        existing ? h('button', { class: 'btn danger', onclick: () => {
+          state.body = state.body.filter((e) => e.d !== existing.d);
+          syncLean(); save(); closeSheet(); toast('Medición eliminada');
+        } }, 'Eliminar') : null),
+      h('p', { class: 'small muted center', text: 'Revisá que los números coincidan con la app de tu balanza.' })));
+  }
+
+  async function importBodyScreenshot(file) {
+    if (!navigator.onLine) { toast('Necesitás conexión para leer la captura.'); return; }
+    let tiles;
+    try { tiles = await imageToTiles(file); } catch (e) { toast(e.message || 'No se pudo procesar la imagen.'); return; }
+    const ctrl = new AbortController();
+    inflight = ctrl;
+    const timer = setTimeout(() => ctrl.abort(), CONFIG.requestTimeoutMs);
+    openSheet('Leyendo la captura…', h('div', { class: 'analyzing' }, h('div', { class: 'spinner', 'aria-hidden': 'true' }),
+      h('div', { class: 'muted', text: 'La IA está leyendo los valores de tu balanza…' })),
+    { persistent: true, onClose: () => { if (inflight === ctrl) { inflight = null; ctrl.abort(); } } });
+    try {
+      const res = await fetch(CONFIG.bodyUrl, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ images: tiles }),
+        signal: ctrl.signal, credentials: 'same-origin', cache: 'no-store',
+      });
+      let data = null;
+      try { data = await res.json(); } catch (_) { /* no JSON */ }
+      if (!res.ok) throw new Error((data && data.error) || `Error del servidor (${res.status}).`);
+      if (inflight !== ctrl) return;
+      const vals = { d: data && data.fecha };
+      let n = 0;
+      for (const f of BODY) if (data && typeof data[f.api] === 'number') { vals[f.k] = data[f.api]; n++; }
+      if (!n) { closeSheet(); toast((data && data.nota) || 'No encontré valores de una balanza en la captura.', 4000); return; }
+      openBodyReview(vals, null, `Leí ${n} valores${data.nota ? ': ' + data.nota : '.'} Revisalos antes de guardar.`);
+    } catch (e) {
+      if (inflight !== ctrl) return;
+      closeSheet();
+      toast(e.name === 'AbortError' ? 'Tardó demasiado. Probá de nuevo.' : (e.message || 'No se pudo leer la captura.'), 4000);
+    } finally {
+      clearTimeout(timer);
+      if (inflight === ctrl) inflight = null;
+    }
+  }
+
+  /* ---------------- ¿Qué cocino con lo que tengo? ---------------- */
+  // Parte orientativa de la meta diaria para cada comida; se usa el menor entre esto y lo que queda hoy.
+  const MEAL_SHARE = { desayuno: 0.25, almuerzo: 0.35, merienda: 0.15, cena: 0.3, snack: 0.1 };
+  function mealBudget(mealId) {
+    const tg = state.targets, eaten = totals(dayItems(todayKey())), sh = MEAL_SHARE[mealId] || 0.25;
+    const cap = (goal, done) => Math.max(0, Math.round(Math.min(goal - done, goal * sh)));
+    return { kcal: cap(tg.kcal, eaten.kcal), p: cap(tg.p, eaten.p), c: cap(tg.c, eaten.c), f: cap(tg.f, eaten.f) };
+  }
+
+  function renderFridge() {
+    const st = ui.fridge || (ui.fridge = { meal: mealByTime(), text: '', photo: null });
+    const sel = { value: st.meal };
+    const budgetEl = h('div', { class: 'small muted' });
+    const go = h('button', { class: 'btn primary', onclick: () => suggestFromFridge(st) }, 'Proponer recetas');
+    const drawBudget = () => {
+      const b = mealBudget(st.meal);
+      budgetEl.textContent = b.kcal >= 100
+        ? `Para ${mealOf(st.meal).label.toLowerCase()}: hasta ${fmt(b.kcal)} kcal, buscando ${fmt(b.p)} g de proteína. Ya incluye tu déficit.`
+        : 'Ya casi llegaste a tu meta de hoy: no queda margen para otra comida.';
+      go.disabled = b.kcal < 100;
+    };
+    drawBudget();
+    const photoBox = h('div');
+    const drawPhoto = () => photoBox.replaceChildren(...(st.photo ? [h('div', { class: 'thumb-row' },
+      h('img', { class: 'thumb', src: st.photo.preview, alt: 'Foto de tus alimentos' }),
+      h('button', { class: 'btn ghost', type: 'button', onclick: () => { st.photo = null; drawPhoto(); } }, 'Quitar foto'))] : []));
+    drawPhoto();
+    const fileIn = h('input', { type: 'file', accept: 'image/*', capture: 'environment', 'aria-label': 'Sacar foto de tus alimentos',
+      onchange: async (e) => {
+        const f = e.target.files && e.target.files[0];
+        if (!f) return;
+        try { st.photo = await fileToJpegBase64(f); drawPhoto(); } catch (err) { toast(err.message || 'No se pudo procesar la imagen.'); }
+      } });
+    const ideas = ui.ideas;
+    return [
+      h('section', { class: 'card', 'aria-label': 'Qué cocino con lo que tengo' },
+        h('h3', { text: '¿Qué cocino con lo que tengo?' }),
+        budgetEl,
+        h('div', { style: { marginTop: '10px' } }, mealChips(sel, (id) => { st.meal = id; drawBudget(); })),
+        h('label', { class: 'field' }, h('span', { text: 'Alimentos que tenés' }),
+          h('textarea', { class: 'input', maxlength: 400, rows: 2, placeholder: 'Ej.: huevos, arroz, atún, tomate, queso cremoso', 'aria-label': 'Alimentos disponibles', oninput: (e) => { st.text = e.target.value; } }, st.text)),
+        h('label', { class: 'btn secondary file-btn' }, '📷 Foto de la heladera o alacena', fileIn),
+        photoBox,
+        h('div', { style: { marginTop: '10px' } }, go)),
+      ideas ? h('div', { class: 'section-lbl', text: `Ideas para ${mealOf(ideas.meal).label.toLowerCase()}` }) : null,
+      ideas && ideas.note ? h('div', { class: 'note', text: ideas.note }) : null,
+      ideas ? ideas.options.map(planMealCard) : null,
+      ideas && ideas.shopping.length ? h('section', { class: 'card', 'aria-label': 'Te faltaría' },
+        h('h3', { text: 'Te faltaría comprar' }), h('ul', { class: 'ing' }, ideas.shopping.map((t) => h('li', { text: t })))) : null,
+    ];
+  }
+
+  async function suggestFromFridge(st) {
+    const text = st.text.trim();
+    if (!st.photo && text.length < 3) { toast('Sacale una foto a tus alimentos o escribí qué tenés.'); return; }
+    if (!navigator.onLine) { toast('Necesitás conexión para pedir ideas.'); return; }
+    const b = mealBudget(st.meal);
+    if (b.kcal < 100) { toast('No queda margen de calorías para otra comida hoy.'); return; }
+    const ctrl = new AbortController();
+    inflight = ctrl;
+    const timer = setTimeout(() => ctrl.abort(), CONFIG.requestTimeoutMs);
+    openSheet('Pensando recetas…', h('div', { class: 'analyzing' }, h('div', { class: 'spinner', 'aria-hidden': 'true' }),
+      h('div', { class: 'muted', text: 'La IA mira lo que tenés y arma opciones con tu proteína…' })),
+    { persistent: true, onClose: () => { if (inflight === ctrl) { inflight = null; ctrl.abort(); } } });
+    try {
+      const res = await fetch(CONFIG.planUrl, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: ctrl.signal, credentials: 'same-origin', cache: 'no-store',
+        body: JSON.stringify({ modo: 'heladera', momento: st.meal, kcal: Math.min(3000, b.kcal), p: Math.min(500, b.p), c: Math.min(900, b.c), f: Math.min(400, b.f),
+          disponibles: text || undefined, image: st.photo ? st.photo.base64 : undefined, preferencias: (state.plan && state.plan.prefs) || undefined }),
+      });
+      let data = null;
+      try { data = await res.json(); } catch (_) { /* no JSON */ }
+      if (!res.ok) throw new Error((data && data.error) || `Error del servidor (${res.status}).`);
+      if (inflight !== ctrl) return;
+      const clean = sanitizeState({ plan: { meals: ((data && data.comidas) || []).map((m) => ({ meal: st.meal, name: m.nombre, kcal: m.kcal, p: m.proteina, c: m.carbohidratos, f: m.grasas, ingredients: m.ingredientes, steps: m.preparacion })) } }).plan;
+      if (!clean) { closeSheet(); toast((data && data.nota) || 'No identifiqué alimentos. Probá con otra foto o escribí la lista.', 4000); return; }
+      ui.ideas = { meal: st.meal, options: clean.meals, note: String((data && data.nota) || '').slice(0, 240), shopping: ((data && data.lista_compras) || []).map((t) => String(t).slice(0, 80)).slice(0, 20) };
+      closeSheet(); toast('Ideas listas');
+    } catch (e) {
+      if (inflight !== ctrl) return;
+      closeSheet();
+      toast(e.name === 'AbortError' ? 'Tardó demasiado. Probá de nuevo.' : (e.message || 'No se pudieron pedir ideas.'), 4000);
+    } finally {
+      clearTimeout(timer);
+      if (inflight === ctrl) inflight = null;
+    }
+  }
+
   /* ---------------- Ajustes ---------------- */
   function renderSettings() {
     const tg = state.targets, p = state.profile;
@@ -1039,8 +1312,8 @@
 
   function openProfileSheet(initial) {
     openSheet('Editar perfil', profileForm(initial || state.profile, (profile) => {
-      state.profile = profile;
-      state.targets = calcTargets(profile);
+      state.profile = { ...state.profile, ...profile };
+      state.targets = calcTargets(state.profile);
       recordWeight(profile.weight);
       save(); closeSheet(); toast('Perfil y meta actualizados');
     }, 'Guardar'));
