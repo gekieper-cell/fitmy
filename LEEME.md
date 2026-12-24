@@ -1,0 +1,64 @@
+# Bocado — despliegue en Vercel
+
+Web app (PWA) para contar calorías y macros, con estimación de comidas por foto usando la API de Claude.
+Esta versión reemplaza el proxy PHP por una **función de Vercel en Node.js** (`api/analyze.mjs`), que es un runtime oficial y no necesita dependencias.
+
+```
+index.html, css/, js/, icons/, sw.js, manifest.webmanifest  → app estática
+api/analyze.mjs   → función serverless (proxy hacia Claude)
+vercel.json       → cabeceras de seguridad y duración máxima de la función
+```
+
+## Opción A — Desde GitHub (recomendada: cada push se despliega solo)
+1. Creá un repositorio **privado** en GitHub y subí el contenido de esta carpeta (no la carpeta en sí: `index.html` tiene que quedar en la raíz).
+2. En https://vercel.com/new → **Import Git Repository** → elegí el repo.
+   - Framework Preset: **Other**. No hace falta comando de build ni directorio de salida.
+3. Antes de desplegar, cargá las variables de entorno (ver más abajo) y tocá **Deploy**.
+
+## Opción B — Con la CLI desde tu PC
+```bash
+cd bocado-vercel
+npx vercel@latest login
+npx vercel@latest              # primer despliegue (preview); responde las preguntas
+npx vercel@latest env add ANTHROPIC_API_KEY production
+npx vercel@latest --prod       # producción
+```
+
+## Variables de entorno (Project → Settings → Environment Variables)
+| Variable | Obligatoria | Valor |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | Sí | Tu clave de https://console.anthropic.com (mejor una exclusiva para Bocado, marcada como **Sensitive**) |
+| `ANTHROPIC_MODEL` | No | `claude-sonnet-5-5` (por defecto) o `claude-haiku-5-5` (más barato) |
+| `ALLOWED_ORIGINS` | No | Ej.: `https://bocado.rioplatense.com`. Si no la definís, se acepta solo el mismo dominio que sirve la app (incluye las URLs `*.vercel.app`) |
+| `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | Muy recomendado | Las crea Vercel solo al agregar Upstash Redis (también sirven `KV_REST_API_URL` / `KV_REST_API_TOKEN`) |
+| `RATE_LIMIT_REQUIRED` | No | `true` para rechazar análisis si Redis no está disponible (protección estricta de costos) |
+| `LIMIT_IP_10MIN` / `LIMIT_IP_DAY` / `LIMIT_GLOBAL_DAY` | No | 15 / 80 / 1000 por defecto |
+| `IP_HASH_SALT` | No | Cadena aleatoria para el hash de IPs |
+
+Después de cambiar variables hay que **volver a desplegar** (Deployments → ⋯ → Redeploy).
+
+### Límites de uso con Redis (importante para los costos)
+Las funciones de Vercel no tienen disco persistente y pueden correr en varias instancias, así que los contadores tienen que vivir en Redis:
+**Project → Storage → Create Database → Upstash for Redis (Marketplace)** → conectalo al proyecto. El plan gratuito alcanza de sobra.
+Sin Redis, la función usa un límite en memoria por instancia, que es débil. En ese caso apoyate en el tope de gasto de la consola de Anthropic.
+
+## Dominio propio
+Project → Settings → **Domains** → agregá, por ejemplo, `bocado.rioplatense.com`. En la zona DNS de Hostinger creá el **CNAME** que te indique Vercel (normalmente `cname.vercel-dns.com`).
+Si definiste `ALLOWED_ORIGINS`, agregá ahí el dominio nuevo.
+
+## Seguridad (resumen)
+- La clave vive solo en las variables de entorno de Vercel y nunca llega al navegador.
+- La función acepta únicamente `POST` JSON del mismo origen o de los orígenes permitidos. Valida que la imagen sea JPG, PNG o WEBP leyendo sus bytes, controla tamaño y resolución, y acota y limpia la respuesta de la IA.
+- El límite por IP usa `x-real-ip`. Vercel sobrescribe esa cabecera, así que el cliente no la puede falsificar. Los contadores guardan un hash con sal, nunca el IP en claro.
+- Las fotos no se guardan ni se registran. El teléfono las reduce a 1280 px y les elimina los metadatos EXIF, como la ubicación.
+- Los datos del usuario quedan solo en su dispositivo (`localStorage`).
+- Cabeceras: CSP estricta, HSTS, `X-Frame-Options: DENY`, `nosniff`, `Permissions-Policy`.
+- Recomendado: tope de gasto mensual en la consola de Anthropic y **Deployment Protection** de Vercel en los previews.
+
+## Probar
+Abrí la URL en Safari del iPhone → completá el perfil → sacale una foto a un plato.
+Para instalarla: **Compartir → Agregar a inicio**.
+Los errores de la función se ven en Vercel → Project → **Logs**. Nunca se registran claves ni imágenes.
+
+## Actualizar
+Al cambiar archivos de la app, subí `VERSION` en `sw.js` para que los teléfonos descarguen la versión nueva.

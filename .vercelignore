@@ -1,0 +1,6 @@
+# No publicar archivos de desarrollo ni documentación interna
+scripts
+CLAUDE.md
+LEEME.md
+.env
+.env.*

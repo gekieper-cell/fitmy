@@ -1,0 +1,761 @@
+/* Bocado — contador de calorías y macros con análisis de fotos por IA.
+ * Los datos se guardan solo en el dispositivo (localStorage).
+ * Las fotos se envían a api/analyze.php para estimarlas y no se guardan.
+ */
+'use strict';
+
+(() => {
+  const CONFIG = {
+    appName: 'Bocado',
+    apiUrl: 'api/analyze',
+    storageKey: 'bocado.v1',
+    maxImageSide: 1280,
+    jpegQuality: 0.82,
+    requestTimeoutMs: 60000,
+    maxRecents: 12,
+  };
+
+  const MEALS = [
+    { id: 'desayuno', label: 'Desayuno', icon: '☕' },
+    { id: 'almuerzo', label: 'Almuerzo', icon: '🍽️' },
+    { id: 'merienda', label: 'Merienda', icon: '🧉' },
+    { id: 'cena', label: 'Cena', icon: '🌙' },
+    { id: 'snack', label: 'Snacks', icon: '🍎' },
+  ];
+  const ACTIVITY = [
+    { id: 'sedentario', label: 'Sedentario', hint: 'Poco o nada de ejercicio', f: 1.2 },
+    { id: 'ligero', label: 'Ligero', hint: '1–3 días por semana', f: 1.375 },
+    { id: 'moderado', label: 'Moderado', hint: '3–5 días por semana', f: 1.55 },
+    { id: 'alto', label: 'Alto', hint: '6–7 días por semana', f: 1.725 },
+  ];
+  const GOALS = [
+    { id: 'bajar', label: 'Bajar' },
+    { id: 'mantener', label: 'Mantener' },
+    { id: 'subir', label: 'Subir' },
+  ];
+
+  /* ---------------- Utilidades ---------------- */
+  const $app = document.getElementById('app');
+  const $sheetRoot = document.getElementById('sheet-root');
+  const $toast = document.getElementById('toast');
+  const nf = new Intl.NumberFormat('es-AR', { maximumFractionDigits: 0 });
+  const fmt = (n) => nf.format(Math.round(Number(n) || 0));
+  const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
+  const num = (v, lo = 0, hi = 99999) => {
+    const n = parseFloat(String(v).replace(',', '.'));
+    return Number.isFinite(n) ? clamp(n, lo, hi) : 0;
+  };
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+
+  /** Crea elementos sin innerHTML (evita XSS con textos de la IA o importados). */
+  function h(tag, props, ...children) {
+    const el = document.createElement(tag);
+    if (props) {
+      for (const [k, v] of Object.entries(props)) {
+        if (v == null || v === false) continue;
+        if (k === 'class') el.className = v;
+        else if (k === 'text') el.textContent = v;
+        else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
+        else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+        else if (k in el && typeof v !== 'string') el[k] = v;
+        else el.setAttribute(k, v === true ? '' : String(v));
+      }
+    }
+    for (const c of children.flat(Infinity)) {
+      if (c == null || c === false) continue;
+      el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+    }
+    return el;
+  }
+  function svg(tag, attrs) {
+    const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+    return el;
+  }
+
+  let toastTimer;
+  function toast(msg, ms = 2600) {
+    $toast.textContent = msg;
+    $toast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => $toast.classList.remove('show'), ms);
+  }
+
+  const pad = (n) => String(n).padStart(2, '0');
+  const dateKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const todayKey = () => dateKey(new Date());
+  function parseKey(k) { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d); }
+  function shiftKey(k, days) { const d = parseKey(k); d.setDate(d.getDate() + days); return dateKey(d); }
+  function dateLabel(k) {
+    const t = todayKey();
+    if (k === t) return 'Hoy';
+    if (k === shiftKey(t, -1)) return 'Ayer';
+    const s = parseKey(k).toLocaleDateString('es-AR', { weekday: 'short', day: 'numeric', month: 'short' });
+    return s.charAt(0).toUpperCase() + s.slice(1);
+  }
+  function mealByTime() {
+    const hr = new Date().getHours();
+    if (hr < 11) return 'desayuno';
+    if (hr < 15) return 'almuerzo';
+    if (hr < 19) return 'merienda';
+    if (hr < 23) return 'cena';
+    return 'snack';
+  }
+
+  /* ---------------- Estado y almacenamiento ---------------- */
+  let storageOk = true;
+  const emptyState = () => ({ v: 1, profile: null, targets: null, days: {}, recents: [] });
+  function load() {
+    try {
+      const raw = localStorage.getItem(CONFIG.storageKey);
+      if (!raw) return emptyState();
+      return sanitizeState(JSON.parse(raw));
+    } catch (e) {
+      storageOk = false;
+      return emptyState();
+    }
+  }
+  function save() {
+    try {
+      localStorage.setItem(CONFIG.storageKey, JSON.stringify(state));
+      storageOk = true;
+    } catch (e) {
+      if (storageOk) toast('No se pudo guardar en este dispositivo (¿modo privado o sin espacio?).', 4000);
+      storageOk = false;
+    }
+  }
+  function cleanItem(it) {
+    if (!it || typeof it !== 'object') return null;
+    const name = String(it.name || '').trim().slice(0, 80);
+    if (!name) return null;
+    return {
+      id: typeof it.id === 'string' ? it.id.slice(0, 40) : uid(),
+      meal: MEALS.some((m) => m.id === it.meal) ? it.meal : 'snack',
+      name,
+      portion: String(it.portion || '').slice(0, 60),
+      kcal: num(it.kcal, 0, 5000),
+      p: num(it.p, 0, 500),
+      c: num(it.c, 0, 800),
+      f: num(it.f, 0, 400),
+      src: ['foto', 'texto', 'manual', 'reciente'].includes(it.src) ? it.src : 'manual',
+      ts: Number.isFinite(it.ts) ? it.ts : Date.now(),
+    };
+  }
+  /** Valida datos cargados o importados para que un archivo manipulado no rompa la app. */
+  function sanitizeState(s) {
+    const out = emptyState();
+    if (!s || typeof s !== 'object') return out;
+    if (s.profile && typeof s.profile === 'object') {
+      const p = s.profile;
+      out.profile = {
+        sex: ['m', 'f', 'x'].includes(p.sex) ? p.sex : 'x',
+        age: num(p.age, 18, 100),
+        height: num(p.height, 120, 230),
+        weight: num(p.weight, 30, 300),
+        activity: ACTIVITY.some((a) => a.id === p.activity) ? p.activity : 'ligero',
+        goal: GOALS.some((g) => g.id === p.goal) ? p.goal : 'mantener',
+      };
+    }
+    if (s.targets && typeof s.targets === 'object') {
+      const t = s.targets;
+      out.targets = { kcal: num(t.kcal, 800, 6000), p: num(t.p, 0, 500), c: num(t.c, 0, 900), f: num(t.f, 0, 400), manual: !!t.manual };
+    }
+    if (s.days && typeof s.days === 'object') {
+      for (const [k, arr] of Object.entries(s.days)) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(k) || !Array.isArray(arr)) continue;
+        const items = arr.map(cleanItem).filter(Boolean).slice(0, 200);
+        if (items.length) out.days[k] = items;
+      }
+    }
+    if (Array.isArray(s.recents)) out.recents = s.recents.map(cleanItem).filter(Boolean).slice(0, CONFIG.maxRecents);
+    if (out.profile && !out.targets) out.targets = calcTargets(out.profile);
+    return out;
+  }
+
+  let state = load();
+  const ui = { tab: 'hoy', day: todayKey() };
+
+  /* ---------------- Cálculo de metas ---------------- */
+  /** Mifflin-St Jeor × actividad, con déficit/superávit moderado y pisos de seguridad. */
+  function calcTargets(p) {
+    const sexAdj = p.sex === 'm' ? 5 : p.sex === 'f' ? -161 : -78;
+    const bmr = 10 * p.weight + 6.25 * p.height - 5 * p.age + sexAdj;
+    const tdee = bmr * (ACTIVITY.find((a) => a.id === p.activity) || ACTIVITY[1]).f;
+    let kcal = tdee;
+    if (p.goal === 'bajar') kcal = tdee - Math.min(500, tdee * 0.2);
+    if (p.goal === 'subir') kcal = tdee + 300;
+    const floor = p.sex === 'm' ? 1500 : p.sex === 'f' ? 1200 : 1350;
+    kcal = Math.round(Math.max(kcal, floor) / 10) * 10;
+    const hm = p.height / 100;
+    const bmi = p.weight / (hm * hm);
+    const refW = bmi > 30 ? 27 * hm * hm : p.weight; // evita sobrestimar proteína con IMC alto
+    const pPerKg = p.goal === 'mantener' ? 1.3 : 1.6;
+    const prot = Math.round(refW * pPerKg);
+    const fat = Math.round((kcal * 0.28) / 9);
+    const carb = Math.max(50, Math.round((kcal - prot * 4 - fat * 9) / 4));
+    return { kcal, p: prot, c: carb, f: fat, manual: false };
+  }
+
+  function dayItems(k) { return state.days[k] || []; }
+  function totals(items) {
+    return items.reduce((a, it) => ({ kcal: a.kcal + it.kcal, p: a.p + it.p, c: a.c + it.c, f: a.f + it.f }), { kcal: 0, p: 0, c: 0, f: 0 });
+  }
+  function addItems(k, items) {
+    const arr = state.days[k] ? state.days[k].slice() : [];
+    for (const raw of items) {
+      const it = cleanItem({ ...raw, id: uid(), ts: Date.now() });
+      if (!it) continue;
+      arr.push(it);
+      pushRecent(it);
+    }
+    state.days[k] = arr;
+    save();
+  }
+  function pushRecent(it) {
+    const key = it.name.toLowerCase() + '|' + it.portion.toLowerCase();
+    state.recents = [it, ...state.recents.filter((r) => r.name.toLowerCase() + '|' + r.portion.toLowerCase() !== key)].slice(0, CONFIG.maxRecents);
+  }
+
+  /* ---------------- Render principal ---------------- */
+  function render() {
+    $app.replaceChildren();
+    if (!state.profile) { $app.append(renderWelcome()); return; }
+    $app.append(ui.tab === 'ajustes' ? renderSettings() : renderToday(), renderTabbar());
+  }
+
+  function renderTabbar() {
+    const tab = (id, ic, label) => h('button', {
+      class: 'tab', 'aria-current': ui.tab === id ? 'page' : null,
+      onclick: () => { ui.tab = id; render(); window.scrollTo(0, 0); },
+    }, h('span', { class: 'ic', 'aria-hidden': 'true', text: ic }), label);
+    return h('nav', { class: 'tabbar', 'aria-label': 'Navegación' },
+      tab('hoy', '◎', 'Diario'),
+      h('button', { class: 'fab', 'aria-label': 'Registrar comida', onclick: () => openAddSheet(mealByTime()) }, '📷'),
+      tab('ajustes', '⚙︎', 'Ajustes'));
+  }
+
+  function renderToday() {
+    const k = ui.day;
+    const items = dayItems(k);
+    const t = totals(items);
+    const tg = state.targets;
+    const remaining = tg.kcal - t.kcal;
+    const isToday = k === todayKey();
+
+    const nav = h('div', { class: 'datenav' },
+      h('button', { 'aria-label': 'Día anterior', onclick: () => { ui.day = shiftKey(k, -1); render(); } }, '‹'),
+      h('span', { class: 'label', text: dateLabel(k) }),
+      h('button', { 'aria-label': 'Día siguiente', disabled: isToday, onclick: () => { ui.day = shiftKey(k, 1); render(); } }, '›'));
+
+    // Anillo de calorías
+    const R = 64, C = 2 * Math.PI * R;
+    const pct = tg.kcal > 0 ? clamp(t.kcal / tg.kcal, 0, 1) : 0;
+    const ringSvg = svg('svg', { viewBox: '0 0 148 148', 'aria-hidden': 'true' });
+    ringSvg.append(
+      svg('circle', { class: 'track', cx: 74, cy: 74, r: R, fill: 'none', 'stroke-width': 12 }),
+      svg('circle', { class: 'bar', cx: 74, cy: 74, r: R, fill: 'none', 'stroke-width': 12, 'stroke-linecap': 'round', 'stroke-dasharray': C.toFixed(2), 'stroke-dashoffset': (C * (1 - pct)).toFixed(2) }));
+    const ring = h('div', { class: 'ring' + (remaining < 0 ? ' over' : ''), role: 'img', 'aria-label': `${fmt(t.kcal)} de ${fmt(tg.kcal)} kilocalorías` },
+      ringSvg,
+      h('div', { class: 'inner' },
+        h('div', { class: 'big', text: fmt(Math.abs(remaining)) }),
+        h('div', { class: 'lbl', text: remaining >= 0 ? 'kcal restantes' : 'kcal de más' })));
+
+    const stat = (label, val) => h('div', { class: 'stat' }, h('span', { class: 'muted', text: label }), h('b', { text: val }));
+    const macro = (cls, name, val, goal) => h('div', { class: `macro ${cls}` + (goal && val > goal * 1.1 ? ' over' : '') },
+      h('div', { class: 'name' }, h('i', { class: `dot ${cls}` }), name),
+      h('div', { class: 'val' }, h('b', { text: fmt(val) }), h('span', { class: 'muted', text: ` / ${fmt(goal)} g` })),
+      h('div', { class: 'meter' }, h('i', { style: { width: `${goal ? clamp((val / goal) * 100, 0, 100) : 0}%` } })));
+
+    const summary = h('section', { class: 'card', 'aria-label': 'Resumen del día' },
+      h('div', { class: 'summary' }, ring,
+        h('div', { class: 'stats' }, stat('Meta', fmt(tg.kcal)), stat('Comido', fmt(t.kcal)), stat('Restan', fmt(Math.max(0, remaining))))),
+      h('div', { class: 'macros' },
+        macro('p', 'Proteína', t.p, tg.p), macro('c', 'Carbos', t.c, tg.c), macro('f', 'Grasas', t.f, tg.f)));
+
+    const meals = MEALS.map((m) => {
+      const its = items.filter((i) => i.meal === m.id);
+      const mt = totals(its);
+      return h('section', { class: 'card', 'aria-label': m.label },
+        h('div', { class: 'meal-head' },
+          h('div', { class: 'meal-title' }, h('span', { class: 'meal-icon', 'aria-hidden': 'true', text: m.icon }),
+            h('div', null, h('h3', { text: m.label }), h('div', { class: 'small muted', text: its.length ? `${fmt(mt.kcal)} kcal` : 'Sin registros' }))),
+          h('button', { class: 'add-btn', 'aria-label': `Agregar a ${m.label}`, onclick: () => openAddSheet(m.id) }, '+ Agregar')),
+        its.length ? h('ul', { class: 'items' }, its.map((it) => h('li', null,
+          h('button', { class: 'item', onclick: () => openEditItem(it) },
+            h('div', { class: 'grow' },
+              h('div', { class: 'nm' }, it.name, it.src === 'foto' ? h('span', { class: 'src-badge', text: 'IA' }) : null),
+              h('div', { class: 'meta', text: [it.portion, `P ${fmt(it.p)} · C ${fmt(it.c)} · G ${fmt(it.f)}`].filter(Boolean).join(' · ') })),
+            h('span', { class: 'kc', text: `${fmt(it.kcal)}` }))))) : null);
+    });
+
+    const empty = items.length ? null : h('div', { class: 'empty muted' },
+      h('div', { class: 'em', 'aria-hidden': 'true', text: '📸' }),
+      h('p', null, 'Tocá el botón de la cámara para sacarle una foto a tu plato. La IA estima calorías y macros y vos lo revisás antes de guardar.'));
+
+    return h('main', { class: 'screen' },
+      h('header', { class: 'topbar' }, h('div', { class: 'brand' }, h('span', { class: 'brand-dot', 'aria-hidden': 'true', text: 'b' }), CONFIG.appName), nav),
+      summary, empty, meals);
+  }
+
+  /* ---------------- Bienvenida / perfil ---------------- */
+  function profileForm(initial, onDone, submitLabel) {
+    const p = { sex: 'x', age: '', height: '', weight: '', activity: 'ligero', goal: 'bajar', ...(initial || {}) };
+    const seg = (options, key, label) => {
+      const wrap = h('div', { class: 'seg', role: 'group', 'aria-label': label });
+      const draw = () => {
+        wrap.replaceChildren(...options.map((o) => h('button', {
+          type: 'button', 'aria-pressed': String(p[key] === o.id),
+          onclick: () => { p[key] = o.id; draw(); update(); },
+        }, o.label)));
+      };
+      draw();
+      return wrap;
+    };
+    const inp = (key, attrs) => h('input', {
+      class: 'input', inputmode: 'decimal', value: p[key] === '' ? '' : String(p[key]), ...attrs,
+      oninput: (e) => { p[key] = e.target.value; update(); },
+    });
+    const actSel = h('select', { class: 'input', onchange: (e) => { p.activity = e.target.value; update(); } },
+      ACTIVITY.map((a) => h('option', { value: a.id, selected: a.id === p.activity }, `${a.label} · ${a.hint}`)));
+    const result = h('div', { class: 'result-box', hidden: true });
+    const err = h('p', { class: 'small', style: { color: 'var(--danger)' }, hidden: true });
+    const submit = h('button', { class: 'btn primary', type: 'submit', disabled: true, text: submitLabel });
+
+    function valid() {
+      const age = parseFloat(p.age), hgt = parseFloat(p.height), w = parseFloat(String(p.weight).replace(',', '.'));
+      if (!(age >= 18 && age <= 100)) return { msg: p.age !== '' ? 'Bocado está pensada para mayores de 18 años (edad entre 18 y 100).' : '' };
+      if (!(hgt >= 120 && hgt <= 230)) return { msg: p.height !== '' ? 'Ingresá tu altura en centímetros (120–230).' : '' };
+      if (!(w >= 30 && w <= 300)) return { msg: p.weight !== '' ? 'Ingresá tu peso en kg (30–300).' : '' };
+      return { ok: { sex: p.sex, age, height: hgt, weight: w, activity: p.activity, goal: p.goal } };
+    }
+    function update() {
+      const v = valid();
+      submit.disabled = !v.ok;
+      err.hidden = !v.msg; err.textContent = v.msg || '';
+      if (v.ok) {
+        const t = calcTargets(v.ok);
+        result.hidden = false;
+        result.replaceChildren(
+          h('div', { class: 'small muted', text: 'Tu meta diaria estimada' }),
+          h('div', { class: 'big', text: `${fmt(t.kcal)} kcal` }),
+          h('div', { class: 'small' }, h('i', { class: 'dot p' }), `P ${t.p} g  `, h('i', { class: 'dot c' }), `C ${t.c} g  `, h('i', { class: 'dot f' }), `G ${t.f} g`));
+      } else result.hidden = true;
+    }
+    const form = h('form', {
+      novalidate: true,
+      onsubmit: (e) => { e.preventDefault(); const v = valid(); if (v.ok) onDone(v.ok); },
+    },
+      h('div', { class: 'field' }, h('span', { text: 'Objetivo', 'aria-hidden': 'true' }), seg(GOALS, 'goal', 'Objetivo')),
+      h('div', { class: 'field' }, h('span', { text: 'Sexo (para el cálculo metabólico)', 'aria-hidden': 'true' }), seg([{ id: 'f', label: 'Mujer' }, { id: 'm', label: 'Hombre' }, { id: 'x', label: 'Prefiero no decir' }], 'sex', 'Sexo')),
+      h('div', { class: 'grid2' },
+        h('label', { class: 'field' }, h('span', { text: 'Edad' }), inp('age', { inputmode: 'numeric', placeholder: 'años', 'aria-label': 'Edad en años' })),
+        h('label', { class: 'field' }, h('span', { text: 'Altura (cm)' }), inp('height', { inputmode: 'numeric', placeholder: 'cm', 'aria-label': 'Altura en centímetros' }))),
+      h('label', { class: 'field' }, h('span', { text: 'Peso actual (kg)' }), inp('weight', { placeholder: 'kg', 'aria-label': 'Peso en kilogramos' })),
+      h('label', { class: 'field' }, h('span', { text: 'Actividad física' }), actSel),
+      err, result, submit);
+    update();
+    return form;
+  }
+
+  function renderWelcome() {
+    return h('main', { class: 'screen welcome' },
+      h('div', { class: 'hero-ic', 'aria-hidden': 'true', text: '🥗' }),
+      h('h1', { text: `Hola, esto es ${CONFIG.appName}` }),
+      h('p', { class: 'muted' }, 'Sacale una foto a tu comida y obtené una estimación de calorías y macros. Primero calculemos tu meta diaria.'),
+      h('div', { class: 'card' }, profileForm(null, (profile) => {
+        state.profile = profile;
+        state.targets = calcTargets(profile);
+        save();
+        render();
+        window.scrollTo(0, 0);
+        toast('¡Listo! Tu meta quedó configurada.');
+      }, 'Empezar')),
+      h('p', { class: 'small muted center' }, 'Tus datos quedan guardados solo en este dispositivo. Bocado no es un dispositivo médico; ante dudas consultá con un profesional de la salud.'));
+  }
+
+  /* ---------------- Hojas inferiores ---------------- */
+  let sheetCleanup = null;
+  function openSheet(title, body, opts = {}) {
+    closeSheet(true);
+    const close = () => closeSheet();
+    const backdrop = h('div', { class: 'backdrop', onclick: opts.persistent ? null : close });
+    const sheet = h('div', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+      h('div', { class: 'sheet-head' }, h('h2', { text: title }), h('button', { class: 'close-x', 'aria-label': 'Cerrar', onclick: close }, '✕')),
+      h('div', { class: 'sheet-body' }, body));
+    $sheetRoot.replaceChildren(backdrop, sheet);
+    document.body.classList.add('locked');
+    const onKey = (e) => { if (e.key === 'Escape') close(); };
+    document.addEventListener('keydown', onKey);
+    sheetCleanup = () => { document.removeEventListener('keydown', onKey); if (opts.onClose) opts.onClose(); };
+    const first = sheet.querySelector('.close-x');
+    if (first) first.focus({ preventScroll: true });
+  }
+  function closeSheet(silent) {
+    if (sheetCleanup) { const c = sheetCleanup; sheetCleanup = null; c(); }
+    $sheetRoot.replaceChildren();
+    document.body.classList.remove('locked');
+    if (!silent) render();
+  }
+
+  function mealChips(sel, onChange) {
+    const wrap = h('div', { class: 'chips', role: 'group', 'aria-label': 'Comida' });
+    const draw = () => wrap.replaceChildren(...MEALS.map((m) => h('button', {
+      type: 'button', class: 'chip', 'aria-pressed': String(sel.value === m.id),
+      onclick: () => { sel.value = m.id; draw(); if (onChange) onChange(m.id); },
+    }, `${m.icon} ${m.label}`)));
+    draw();
+    return wrap;
+  }
+
+  /* ---------- Agregar comida ---------- */
+  function openAddSheet(mealId) {
+    const sel = { value: mealId };
+    const hint = h('input', { class: 'input', maxlength: 200, placeholder: 'Opcional: "sin azúcar", "porción grande"…', 'aria-label': 'Detalle opcional para la foto' });
+    const fileInput = (capture) => h('input', {
+      type: 'file', accept: 'image/*', capture: capture ? 'environment' : null, 'aria-label': capture ? 'Sacar foto' : 'Elegir foto',
+      onchange: (e) => { const f = e.target.files && e.target.files[0]; if (f) analyzePhoto(f, sel.value, hint.value.trim()); },
+    });
+    const recents = state.recents.slice(0, 8);
+    const body = h('div', null,
+      mealChips(sel),
+      h('label', { class: 'field' }, h('span', { text: 'Detalle para la IA' }), hint),
+      h('div', { class: 'choice-list' },
+        h('label', { class: 'choice hero' }, h('span', { class: 'ci', 'aria-hidden': 'true', text: '📷' }),
+          h('div', null, h('b', { text: 'Sacar foto' }), h('div', { class: 'small muted', text: 'La IA estima el plato' })), fileInput(true)),
+        h('label', { class: 'choice' }, h('span', { class: 'ci', 'aria-hidden': 'true', text: '🖼️' }),
+          h('div', null, h('b', { text: 'Elegir de la galería' }), h('div', { class: 'small muted', text: 'Usá una foto que ya tengas' })), fileInput(false)),
+        h('button', { class: 'choice', type: 'button', onclick: () => openTextSheet(sel.value) }, h('span', { class: 'ci', 'aria-hidden': 'true', text: '✍️' }),
+          h('div', null, h('b', { text: 'Describir lo que comí' }), h('div', { class: 'small muted', text: 'Ej.: "2 empanadas de carne y una coca zero"' }))),
+        h('button', { class: 'choice', type: 'button', onclick: () => openReview({ items: [{ name: '', portion: '', kcal: 0, p: 0, c: 0, f: 0 }] }, sel.value, 'manual') },
+          h('span', { class: 'ci', 'aria-hidden': 'true', text: '✏️' }),
+          h('div', null, h('b', { text: 'Cargar a mano' }), h('div', { class: 'small muted', text: 'Si ya sabés los valores' })))),
+      recents.length ? h('div', null,
+        h('div', { class: 'section-lbl', text: 'Recientes' }),
+        recents.map((r) => h('div', { class: 'recent' },
+          h('div', { class: 'grow' }, h('div', { class: 'nm', style: { fontWeight: '600' }, text: r.name }),
+            h('div', { class: 'small muted', text: [r.portion, `${fmt(r.kcal)} kcal`].filter(Boolean).join(' · ') })),
+          h('button', {
+            class: 'plus', 'aria-label': `Agregar ${r.name}`,
+            onclick: () => { addItems(ui.day, [{ ...r, meal: sel.value, src: 'reciente' }]); closeSheet(); toast(`${r.name} agregado`); },
+          }, '+')))) : null);
+    openSheet('Registrar comida', body);
+  }
+
+  function openTextSheet(mealId) {
+    const sel = { value: mealId };
+    const ta = h('textarea', { class: 'input', maxlength: 300, placeholder: 'Ej.: Milanesa napolitana con puré, una porción mediana, y un vaso de agua', 'aria-label': 'Descripción de la comida' });
+    const go = h('button', { class: 'btn primary', type: 'button', onclick: () => { const t = ta.value.trim(); if (t.length < 3) { toast('Contame un poco más de lo que comiste.'); return; } analyzeRequest({ text: t }, sel.value, null, 'texto'); } }, 'Analizar');
+    openSheet('Describir comida', h('div', null, mealChips(sel), h('label', { class: 'field' }, h('span', { text: '¿Qué comiste?' }), ta), go));
+    setTimeout(() => ta.focus(), 250);
+  }
+
+  /* ---------- Imagen: reducir y comprimir antes de enviar ---------- */
+  async function fileToJpegBase64(file) {
+    if (!/^image\//.test(file.type || 'image/')) throw new Error('El archivo no es una imagen.');
+    if (file.size > 30 * 1024 * 1024) throw new Error('La imagen es demasiado grande.');
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const i = new Image();
+        i.onload = () => resolve(i);
+        i.onerror = () => reject(new Error('No se pudo leer la imagen.'));
+        i.src = url;
+      });
+      const scale = Math.min(1, CONFIG.maxImageSide / Math.max(img.naturalWidth, img.naturalHeight));
+      const w = Math.max(1, Math.round(img.naturalWidth * scale));
+      const hgt = Math.max(1, Math.round(img.naturalHeight * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w; canvas.height = hgt;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, hgt);
+      ctx.drawImage(img, 0, 0, w, hgt); // también descarta metadatos EXIF (ubicación GPS, etc.)
+      const dataUrl = canvas.toDataURL('image/jpeg', CONFIG.jpegQuality);
+      return { base64: dataUrl.split(',')[1], preview: dataUrl };
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  async function analyzePhoto(file, mealId, hint) {
+    let img;
+    try { img = await fileToJpegBase64(file); }
+    catch (e) { toast(e.message || 'No se pudo procesar la imagen.'); return; }
+    analyzeRequest({ image: img.base64, media_type: 'image/jpeg', text: hint || undefined }, mealId, img.preview, 'foto');
+  }
+
+  let inflight = null;
+  async function analyzeRequest(payload, mealId, preview, src) {
+    if (!navigator.onLine) {
+      openErrorSheet('Sin conexión. Para analizar con IA necesitás internet; mientras tanto podés cargarlo a mano.', mealId, payload, preview, src);
+      return;
+    }
+    const ctrl = new AbortController();
+    inflight = ctrl;
+    const timer = setTimeout(() => ctrl.abort(), CONFIG.requestTimeoutMs);
+    openSheet('Analizando…', h('div', null,
+      preview ? h('img', { class: 'preview', src: preview, alt: 'Foto de la comida' }) : null,
+      h('div', { class: 'analyzing' }, h('div', { class: 'spinner', 'aria-hidden': 'true' }),
+        h('div', { class: 'muted', text: src === 'foto' ? 'Identificando alimentos y porciones…' : 'Calculando calorías y macros…' }))),
+    // Si el usuario cierra la hoja, se cancela el pedido sin mostrar error.
+    { persistent: true, onClose: () => { if (inflight === ctrl) { inflight = null; ctrl.abort(); } } });
+
+    try {
+      const res = await fetch(CONFIG.apiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, meal: mealId }),
+        signal: ctrl.signal,
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      let data = null;
+      try { data = await res.json(); } catch (_) { /* respuesta no JSON */ }
+      if (!res.ok) throw new Error((data && data.error) || `Error del servidor (${res.status}).`);
+      if (!data || !Array.isArray(data.items)) throw new Error('Respuesta inesperada del servidor.');
+      if (inflight !== ctrl) return;
+      if (!data.items.length) {
+        openErrorSheet(data.nota || 'No pude identificar comida en la imagen. Probá con otra foto o describila.', mealId, payload, preview, src);
+        return;
+      }
+      openReview({
+        items: data.items.map((i) => ({ name: i.nombre, portion: i.porcion, kcal: i.kcal, p: i.proteina, c: i.carbohidratos, f: i.grasas })),
+        confidence: data.confianza, note: data.nota, preview,
+      }, mealId, src);
+    } catch (e) {
+      if (inflight !== ctrl) return;
+      const msg = e.name === 'AbortError' ? 'El análisis tardó demasiado. Probá de nuevo.' : (e.message || 'No se pudo analizar.');
+      openErrorSheet(msg, mealId, payload, preview, src);
+    } finally {
+      clearTimeout(timer);
+      if (inflight === ctrl) inflight = null;
+    }
+  }
+
+  function openErrorSheet(msg, mealId, payload, preview, src) {
+    openSheet('No se pudo analizar', h('div', { class: 'stack' },
+      preview ? h('img', { class: 'preview', src: preview, alt: 'Foto de la comida' }) : null,
+      h('p', { text: msg }),
+      h('button', { class: 'btn primary', onclick: () => analyzeRequest(payload, mealId, preview, src) }, 'Reintentar'),
+      h('button', { class: 'btn secondary', onclick: () => openReview({ items: [{ name: '', portion: '', kcal: 0, p: 0, c: 0, f: 0 }] }, mealId, 'manual') }, 'Cargar a mano')));
+  }
+
+  /* ---------- Revisión antes de guardar ---------- */
+  function openReview(result, mealId, src) {
+    const sel = { value: mealId };
+    let factor = 1;
+    const rows = result.items.map((i) => ({ name: i.name || '', portion: i.portion || '', kcal: num(i.kcal, 0, 5000), p: num(i.p, 0, 500), c: num(i.c, 0, 800), f: num(i.f, 0, 400) }));
+    const list = h('div');
+    const totalBox = h('div', { class: 'totals' });
+    const saveBtn = h('button', { class: 'btn primary', type: 'button' });
+
+    function drawTotals() {
+      const t = rows.reduce((a, r) => ({ kcal: a.kcal + r.kcal, p: a.p + r.p, c: a.c + r.c, f: a.f + r.f }), { kcal: 0, p: 0, c: 0, f: 0 });
+      totalBox.replaceChildren(
+        h('div', null, h('div', { class: 'small muted', text: 'Total' }), h('div', { class: 't-k', text: `${fmt(t.kcal * factor)} kcal` })),
+        h('div', { class: 'small', style: { textAlign: 'right' } },
+          h('div', null, h('i', { class: 'dot p' }), `P ${fmt(t.p * factor)} g`),
+          h('div', null, h('i', { class: 'dot c' }), `C ${fmt(t.c * factor)} g`),
+          h('div', null, h('i', { class: 'dot f' }), `G ${fmt(t.f * factor)} g`)));
+      const n = rows.filter((r) => r.name.trim()).length;
+      saveBtn.disabled = n === 0;
+      saveBtn.textContent = `Guardar en ${MEALS.find((m) => m.id === sel.value).label}`;
+    }
+    function numField(r, key, label, max) {
+      return h('label', { class: 'field' }, h('span', { class: 'mini-lbl', text: label }),
+        h('input', { class: 'input', inputmode: 'decimal', value: r[key] ? String(Math.round(r[key] * 10) / 10) : '', placeholder: '0', 'aria-label': label,
+          oninput: (e) => { r[key] = num(e.target.value, 0, max); drawTotals(); } }));
+    }
+    function drawList() {
+      list.replaceChildren(...rows.map((r, idx) => h('div', { class: 'rv-item' },
+        h('div', { class: 'row' },
+          h('input', { class: 'input', value: r.name, maxlength: 80, placeholder: 'Alimento', 'aria-label': 'Nombre del alimento', oninput: (e) => { r.name = e.target.value; drawTotals(); } }),
+          h('button', { class: 'rm', type: 'button', 'aria-label': 'Quitar', onclick: () => { rows.splice(idx, 1); drawList(); drawTotals(); } }, '✕')),
+        h('div', { class: 'row' },
+          h('input', { class: 'input', value: r.portion, maxlength: 60, placeholder: 'Porción (ej.: 1 plato, 150 g)', 'aria-label': 'Porción', oninput: (e) => { r.portion = e.target.value; } })),
+        h('div', { class: 'grid4' }, numField(r, 'kcal', 'kcal', 5000), numField(r, 'p', 'Prot g', 500), numField(r, 'c', 'Carb g', 800), numField(r, 'f', 'Grasa g', 400)))));
+    }
+    const factorWrap = h('div', { class: 'factor', role: 'group', 'aria-label': 'Ajustar porción' });
+    function drawFactor() {
+      factorWrap.replaceChildren(...[0.5, 0.75, 1, 1.25, 1.5, 2].map((fv) => h('button', {
+        type: 'button', class: 'chip', 'aria-pressed': String(factor === fv),
+        onclick: () => { factor = fv; drawFactor(); drawTotals(); },
+      }, `${String(fv).replace('.', ',')}×`)));
+    }
+
+    saveBtn.addEventListener('click', () => {
+      const valid = rows.filter((r) => r.name.trim());
+      if (!valid.length) return;
+      addItems(ui.day, valid.map((r) => ({
+        meal: sel.value, src,
+        name: r.name.trim(),
+        portion: factor !== 1 ? `${r.portion ? r.portion + ' ' : ''}(×${String(factor).replace('.', ',')})`.trim() : r.portion,
+        kcal: r.kcal * factor, p: r.p * factor, c: r.c * factor, f: r.f * factor,
+      })));
+      closeSheet();
+      toast(valid.length === 1 ? 'Comida guardada' : `${valid.length} alimentos guardados`);
+    });
+
+    drawList(); drawFactor(); drawTotals();
+    const conf = result.confidence && ['alta', 'media', 'baja'].includes(result.confidence) ? result.confidence : null;
+    const isAI = src === 'foto' || src === 'texto';
+    openSheet(isAI ? 'Revisá la estimación' : 'Cargar comida', h('div', null,
+      result.preview ? h('img', { class: 'preview', src: result.preview, alt: 'Foto de la comida', style: { maxHeight: '170px', marginBottom: '12px' } }) : null,
+      mealChips(sel, drawTotals),
+      conf ? h('div', { style: { marginBottom: '6px' } }, h('span', { class: `badge ${conf}`, text: `Confianza ${conf}` })) : null,
+      result.note ? h('div', { class: 'note', text: result.note }) : null,
+      list,
+      h('button', { class: 'btn ghost', type: 'button', onclick: () => { rows.push({ name: '', portion: '', kcal: 0, p: 0, c: 0, f: 0 }); drawList(); drawTotals(); } }, '+ Agregar otro alimento'),
+      isAI ? h('div', null, h('div', { class: 'section-lbl', text: 'Ajustar porción total' }), factorWrap) : null,
+      totalBox,
+      saveBtn,
+      isAI ? h('p', { class: 'small muted center', text: 'Es una estimación aproximada. Corregí lo que haga falta antes de guardar.' }) : null));
+  }
+
+  /* ---------- Editar / borrar un registro ---------- */
+  function openEditItem(it) {
+    const d = { ...it };
+    const sel = { value: d.meal };
+    const f = (key, label, max, isText) => h('label', { class: 'field' }, h('span', { text: label }),
+      h('input', { class: 'input', value: isText ? d[key] : String(Math.round(d[key] * 10) / 10), inputmode: isText ? null : 'decimal', maxlength: isText ? 80 : null,
+        oninput: (e) => { d[key] = isText ? e.target.value : num(e.target.value, 0, max); } }));
+    openSheet('Editar registro', h('div', null,
+      mealChips(sel),
+      f('name', 'Alimento', 0, true), f('portion', 'Porción', 0, true),
+      h('div', { class: 'grid2' }, f('kcal', 'Calorías (kcal)', 5000), f('p', 'Proteína (g)', 500)),
+      h('div', { class: 'grid2' }, f('c', 'Carbohidratos (g)', 800), f('f', 'Grasas (g)', 400)),
+      h('div', { class: 'stack' },
+        h('button', { class: 'btn primary', onclick: () => {
+          if (!String(d.name).trim()) { toast('El nombre no puede quedar vacío.'); return; }
+          const clean = cleanItem({ ...d, meal: sel.value });
+          state.days[ui.day] = dayItems(ui.day).map((x) => (x.id === it.id ? clean : x));
+          save(); closeSheet(); toast('Registro actualizado');
+        } }, 'Guardar cambios'),
+        h('button', { class: 'btn danger', onclick: () => {
+          state.days[ui.day] = dayItems(ui.day).filter((x) => x.id !== it.id);
+          if (!state.days[ui.day].length) delete state.days[ui.day];
+          save(); closeSheet(); toast('Registro eliminado');
+        } }, 'Eliminar'))));
+  }
+
+  /* ---------------- Ajustes ---------------- */
+  function renderSettings() {
+    const tg = state.targets, p = state.profile;
+    const goal = GOALS.find((g) => g.id === p.goal);
+    const act = ACTIVITY.find((a) => a.id === p.activity);
+    const row = (label, opts = {}) => h(opts.file ? 'label' : 'button', { class: 'list-row' + (opts.danger ? ' danger' : ''), onclick: opts.onclick || null },
+      h('span', null, label, opts.sub ? h('div', { class: 'small muted', text: opts.sub }) : null),
+      opts.danger ? null : h('span', { class: 'chev', 'aria-hidden': 'true', text: '›' }), opts.file || null);
+
+    const importInput = h('input', { type: 'file', accept: 'application/json,.json', 'aria-label': 'Importar copia', onchange: (e) => importData(e.target.files && e.target.files[0]) });
+
+    return h('main', { class: 'screen' },
+      h('header', { class: 'topbar' }, h('h1', { text: 'Ajustes' })),
+      h('div', { class: 'card' },
+        h('div', { class: 'small muted', style: { marginBottom: '8px' }, text: tg.manual ? 'Meta diaria (ajustada a mano)' : 'Meta diaria (calculada)' }),
+        h('div', { class: 'targets' },
+          h('div', null, h('b', { text: fmt(tg.kcal) }), h('span', { class: 'small muted', text: 'kcal' })),
+          h('div', null, h('b', { text: fmt(tg.p) }), h('span', { class: 'small muted' }, h('i', { class: 'dot p' }), 'prot')),
+          h('div', null, h('b', { text: fmt(tg.c) }), h('span', { class: 'small muted' }, h('i', { class: 'dot c' }), 'carb')),
+          h('div', null, h('b', { text: fmt(tg.f) }), h('span', { class: 'small muted' }, h('i', { class: 'dot f' }), 'grasa')))),
+      h('div', { class: 'section-lbl', text: 'Perfil y metas' }),
+      h('div', { class: 'list' },
+        row('Editar perfil', { sub: `${goal.label} peso · ${fmt(p.weight)} kg · ${act.label}`, onclick: openProfileSheet }),
+        row('Ajustar metas a mano', { sub: 'Calorías y macros personalizados', onclick: openTargetsSheet }),
+        tg.manual ? row('Volver a la meta calculada', { onclick: () => { state.targets = calcTargets(p); save(); render(); toast('Meta recalculada'); } }) : null),
+      h('div', { class: 'section-lbl', text: 'Tus datos' }),
+      h('div', { class: 'list' },
+        row('Exportar copia de seguridad', { sub: 'Descarga un archivo .json', onclick: exportData }),
+        row('Importar copia de seguridad', { sub: 'Reemplaza los datos actuales', file: importInput }),
+        row('Borrar todos los datos', { danger: true, onclick: confirmWipe })),
+      h('div', { class: 'section-lbl', text: 'Instalar en el iPhone' }),
+      h('div', { class: 'card small' },
+        h('p', { style: { marginTop: 0 } }, 'En Safari tocá el botón ', h('b', { text: 'Compartir' }), ' y elegí ', h('b', { text: 'Agregar a inicio' }), '. Bocado se abre a pantalla completa, como una app.')),
+      h('div', { class: 'section-lbl', text: 'Privacidad' }),
+      h('div', { class: 'card small muted' },
+        h('p', { style: { marginTop: 0 } }, 'Tu perfil y tu diario se guardan solo en este dispositivo: no hay cuentas ni base de datos en el servidor. Si borrás los datos de Safari, se pierden; usá la copia de seguridad.'),
+        h('p', null, 'Las fotos se achican y se les quitan los metadatos (como la ubicación) antes de enviarlas. Se usan solo para estimar la comida con IA y el servidor no las guarda.'),
+        h('p', { style: { marginBottom: 0 } }, 'Bocado no es un dispositivo médico y sus estimaciones son aproximadas. Antes de cambiar tu dieta o tu medicación, consultá con un profesional de la salud.')),
+      !storageOk ? h('p', { class: 'small center', style: { color: 'var(--danger)' }, text: 'Atención: este navegador no está guardando datos (¿navegación privada?).' }) : null);
+  }
+
+  function openProfileSheet() {
+    openSheet('Editar perfil', profileForm(state.profile, (profile) => {
+      state.profile = profile;
+      state.targets = calcTargets(profile);
+      save(); closeSheet(); toast('Perfil y meta actualizados');
+    }, 'Guardar'));
+  }
+
+  function openTargetsSheet() {
+    const t = { ...state.targets };
+    const kcalInfo = h('p', { class: 'small muted' });
+    const upd = () => { const m = t.p * 4 + t.c * 4 + t.f * 9; kcalInfo.textContent = `Los macros suman ${fmt(m)} kcal (${t.kcal ? fmt((m / t.kcal) * 100) : 0}% de la meta).`; };
+    const f = (key, label, lo, hi) => h('label', { class: 'field' }, h('span', { text: label }),
+      h('input', { class: 'input', inputmode: 'numeric', value: String(Math.round(t[key])), oninput: (e) => { t[key] = num(e.target.value, 0, hi); upd(); }, 'data-lo': lo }));
+    upd();
+    openSheet('Metas personalizadas', h('div', null,
+      f('kcal', 'Calorías diarias (kcal)', 800, 6000),
+      h('div', { class: 'grid2' }, f('p', 'Proteína (g)', 0, 500), f('c', 'Carbohidratos (g)', 0, 900)),
+      f('f', 'Grasas (g)', 0, 400),
+      kcalInfo,
+      h('button', { class: 'btn primary', onclick: () => {
+        if (t.kcal < 800) { toast('La meta no puede ser menor a 800 kcal.'); return; }
+        state.targets = { ...t, manual: true };
+        save(); closeSheet(); toast('Metas guardadas');
+      } }, 'Guardar metas')));
+  }
+
+  function exportData() {
+    const blob = new Blob([JSON.stringify({ app: 'bocado', exportedAt: new Date().toISOString(), ...state }, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = h('a', { href: url, download: `bocado-copia-${todayKey()}.json` });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    toast('Copia exportada');
+  }
+
+  async function importData(file) {
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) { toast('El archivo es demasiado grande.'); return; }
+    try {
+      const data = JSON.parse(await file.text());
+      if (!data || data.app !== 'bocado') throw new Error('No parece una copia de Bocado.');
+      const clean = sanitizeState(data);
+      if (!clean.profile) throw new Error('La copia no tiene un perfil válido.');
+      state = clean;
+      save(); render(); toast('Copia importada');
+    } catch (e) {
+      toast(e.message && !e.message.includes('JSON') ? e.message : 'El archivo no es válido.');
+    }
+  }
+
+  function confirmWipe() {
+    openSheet('¿Borrar todo?', h('div', { class: 'stack' },
+      h('p', { text: 'Se eliminan tu perfil, tus metas y todo el diario de este dispositivo. No se puede deshacer.' }),
+      h('button', { class: 'btn danger', onclick: () => {
+        try { localStorage.removeItem(CONFIG.storageKey); } catch (_) { /* nada */ }
+        state = emptyState(); ui.tab = 'hoy'; ui.day = todayKey();
+        closeSheet(); toast('Datos borrados');
+      } }, 'Sí, borrar todo'),
+      h('button', { class: 'btn secondary', onclick: () => closeSheet() }, 'Cancelar')));
+  }
+
+  /* ---------------- Inicio ---------------- */
+  // Si la app queda abierta y cambia el día, volver a "hoy" al regresar.
+  let lastToday = todayKey();
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && todayKey() !== lastToday) {
+      if (ui.day === lastToday) ui.day = todayKey();
+      lastToday = todayKey();
+      if (!$sheetRoot.childElementCount) render();
+    }
+  });
+
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+    window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => {}); });
+  }
+
+  render();
+})();

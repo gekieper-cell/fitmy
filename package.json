@@ -1,0 +1,13 @@
+{
+  "name": "bocado",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Contador de calorías y macros con análisis de fotos por IA (PWA para iPhone).",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:real": "REAL=1 node scripts/dev.mjs",
+    "test:api": "node scripts/test-api.mjs"
+  }
+}
