@@ -14,41 +14,12 @@
  *
  * Las imágenes no se guardan ni se registran.
  */
-import { createHash } from 'node:crypto';
-
-const env = (k, d = '') => (process.env[k] ?? d).toString().trim();
-const intEnv = (k, d) => { const n = parseInt(env(k), 10); return Number.isFinite(n) && n > 0 ? n : d; };
+import { intEnv, fail, json, methodNotAllowed, originAllowed, readJson, limitOrFail, cleanStr, cleanNum, escapeTags, stripControl, callClaude, requireApiKey } from './_lib.mjs';
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;   // Vercel corta en 4,5 MB; las fotos de la app pesan mucho menos
 const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
 const MAX_IMAGE_SIDE = 4096;
 const MEALS = { desayuno: 'desayuno', almuerzo: 'almuerzo', merienda: 'merienda', cena: 'cena', snack: 'colación/snack' };
-
-const SECURITY_HEADERS = {
-  'Content-Type': 'application/json; charset=utf-8',
-  'Cache-Control': 'no-store',
-  'X-Content-Type-Options': 'nosniff',
-  'Referrer-Policy': 'no-referrer',
-  'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
-};
-const json = (status, body, extra = {}) =>
-  new Response(JSON.stringify(body), { status, headers: { ...SECURITY_HEADERS, ...extra } });
-const fail = (status, error, extra) => json(status, { error }, extra);
-
-/* ---------------- Origen ---------------- */
-function originAllowed(request) {
-  const origin = request.headers.get('origin');
-  const allowed = env('ALLOWED_ORIGINS').split(',').map((s) => s.trim().replace(/\/$/, '')).filter(Boolean);
-  if (origin) {
-    const o = origin.replace(/\/$/, '');
-    if (allowed.length) return allowed.includes(o);
-    // Sin lista: solo el mismo host desde el que se sirve la app (sirve también para las URLs *.vercel.app).
-    const host = request.headers.get('x-forwarded-host') || request.headers.get('host');
-    try { return !!host && new URL(o).host === host; } catch { return false; }
-  }
-  // Sin cabecera Origin: aceptar solo si el navegador declara que el pedido es del mismo sitio.
-  return request.headers.get('sec-fetch-site') === 'same-origin';
-}
 
 /* ---------------- Validación de imagen por contenido ---------------- */
 function sniffImage(buf) {
@@ -86,73 +57,6 @@ function sniffImage(buf) {
   }
   return null;
 }
-
-/* ---------------- Límites de uso ---------------- */
-const memCounters = new Map(); // respaldo por instancia (no compartido entre instancias)
-function memIncr(key, ttlSec) {
-  const now = Date.now();
-  const e = memCounters.get(key);
-  if (!e || e.exp < now) { memCounters.set(key, { n: 1, exp: now + ttlSec * 1000 }); return 1; }
-  e.n += 1;
-  if (memCounters.size > 5000) for (const [k, v] of memCounters) if (v.exp < now) memCounters.delete(k);
-  return e.n;
-}
-function redisConfig() {
-  const url = env('UPSTASH_REDIS_REST_URL') || env('KV_REST_API_URL');
-  const token = env('UPSTASH_REDIS_REST_TOKEN') || env('KV_REST_API_TOKEN');
-  return url && token ? { url: url.replace(/\/$/, ''), token } : null;
-}
-/** Incrementa varios contadores de ventana fija en una sola ida a Redis. Devuelve los valores o null si falla. */
-async function redisIncr(cfg, entries) {
-  const cmds = entries.flatMap(([key, ttl]) => [['INCR', key], ['EXPIRE', key, String(ttl)]]);
-  try {
-    const res = await fetch(`${cfg.url}/pipeline`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${cfg.token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify(cmds),
-      signal: AbortSignal.timeout(3000),
-    });
-    if (!res.ok) return null;
-    const out = await res.json();
-    if (!Array.isArray(out)) return null;
-    return entries.map((_, i) => Number(out[i * 2]?.result));
-  } catch {
-    return null;
-  }
-}
-async function checkLimits(ip) {
-  const salt = env('IP_HASH_SALT') || createHash('sha256').update('bocado|' + env('ANTHROPIC_API_KEY')).digest('hex');
-  const ipHash = createHash('sha256').update(salt + '|' + ip).digest('hex').slice(0, 32); // nunca se guarda el IP en claro
-  const now = Math.floor(Date.now() / 1000);
-  const day = new Date().toISOString().slice(0, 10);
-  const entries = [
-    [`bocado:ip10:${ipHash}:${Math.floor(now / 600)}`, 660, intEnv('LIMIT_IP_10MIN', 15), 'ip10'],
-    [`bocado:ipday:${ipHash}:${day}`, 90000, intEnv('LIMIT_IP_DAY', 80), 'ipday'],
-    [`bocado:global:${day}`, 90000, intEnv('LIMIT_GLOBAL_DAY', 1000), 'global'],
-  ];
-  const cfg = redisConfig();
-  let counts = cfg ? await redisIncr(cfg, entries.map(([k, t]) => [k, t])) : null;
-  if (!counts || counts.some((n) => !Number.isFinite(n))) {
-    if (env('RATE_LIMIT_REQUIRED') === 'true') return { ok: false, status: 503, error: 'El servicio no está disponible en este momento.' };
-    if (cfg) console.warn('[bocado] Redis no respondió; usando límites en memoria');
-    counts = entries.map(([k, t]) => memIncr(k, t));
-  }
-  for (let i = 0; i < entries.length; i++) {
-    if (counts[i] > entries[i][2]) {
-      if (entries[i][3] === 'global') return { ok: false, status: 503, error: 'Se alcanzó el límite diario de análisis. Probá mañana o cargalo a mano.' };
-      return { ok: false, status: 429, error: 'Hiciste muchos análisis seguidos. Esperá unos minutos y probá de nuevo.', retry: entries[i][3] === 'ip10' ? 600 : 3600 };
-    }
-  }
-  return { ok: true };
-}
-
-/* ---------------- Saneamiento de salida ---------------- */
-const cleanStr = (v, max) => (typeof v === 'string' ? v : '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max);
-const cleanNum = (v, max) => {
-  const n = typeof v === 'number' ? v : parseFloat(v);
-  return Number.isFinite(n) && n > 0 ? Math.round(Math.min(n, max) * 10) / 10 : 0;
-};
-const escapeTags = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 const SYSTEM = `Sos un asistente de nutrición que estima calorías y macronutrientes de comidas a partir de fotos o descripciones.
 Reglas:
@@ -196,36 +100,22 @@ const TOOL = {
 };
 
 /* ---------------- Handlers ---------------- */
-const methodNotAllowed = () => fail(405, 'Método no permitido.', { Allow: 'POST' });
-export const GET = methodNotAllowed;
-export const PUT = methodNotAllowed;
-export const DELETE = methodNotAllowed;
-export const PATCH = methodNotAllowed;
+export const GET = methodNotAllowed('POST');
+export const PUT = GET;
+export const DELETE = GET;
+export const PATCH = GET;
 
 export async function POST(request) {
-  const apiKey = env('ANTHROPIC_API_KEY');
-  if (apiKey.length < 20) {
-    console.error('[bocado] Falta ANTHROPIC_API_KEY');
-    return fail(500, 'El servicio no está configurado.');
-  }
   if (!originAllowed(request)) return fail(403, 'Origen no permitido.');
-  if (!(request.headers.get('content-type') || '').toLowerCase().startsWith('application/json')) return fail(415, 'Se esperaba JSON.');
-
-  const declared = parseInt(request.headers.get('content-length') || '0', 10);
-  if (declared > MAX_BODY_BYTES) return fail(413, 'La solicitud es demasiado grande.');
-  let raw;
-  try { raw = await request.text(); } catch { return fail(400, 'No se pudo leer la solicitud.'); }
-  if (!raw || Buffer.byteLength(raw) > MAX_BODY_BYTES) return fail(413, 'La solicitud es demasiado grande.');
-
-  let input;
-  try { input = JSON.parse(raw); } catch { return fail(400, 'JSON inválido.'); }
-  raw = null;
-  if (!input || typeof input !== 'object' || Array.isArray(input)) return fail(400, 'JSON inválido.');
+  const noKey = requireApiKey();
+  if (noKey) return noKey;
+  let { input, error } = await readJson(request, MAX_BODY_BYTES);
+  if (error) return error;
 
   let text = '';
   if (input.text !== undefined) {
     if (typeof input.text !== 'string') return fail(400, 'Texto inválido.');
-    text = input.text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, 300).trim();
+    text = stripControl(input.text).slice(0, 300).trim();
   }
   const meal = typeof input.meal === 'string' && Object.hasOwn(MEALS, input.meal) ? MEALS[input.meal] : null;
 
@@ -247,9 +137,10 @@ export async function POST(request) {
   input = null;
   if (!image && text.length < 3) return fail(400, 'Mandá una foto o una descripción de la comida.');
 
-  const ip = request.headers.get('x-real-ip') || (request.headers.get('x-forwarded-for') || '').split(',')[0].trim() || '0.0.0.0';
-  const lim = await checkLimits(ip);
-  if (!lim.ok) return fail(lim.status, lim.error, lim.retry ? { 'Retry-After': String(lim.retry) } : {});
+  const limited = await limitOrFail(request, {
+    ip10: intEnv('LIMIT_IP_10MIN', 15), ipDay: intEnv('LIMIT_IP_DAY', 80), globalDay: intEnv('LIMIT_GLOBAL_DAY', 1000), label: 'análisis',
+  });
+  if (limited) return limited;
 
   const content = [];
   if (image) content.push({ type: 'image', source: { type: 'base64', media_type: image.media_type, data: image.data } });
@@ -258,43 +149,9 @@ export async function POST(request) {
   if (text) prompt += `\n<detalle_usuario>${escapeTags(text)}</detalle_usuario>`;
   content.push({ type: 'text', text: prompt });
 
-  let res;
-  try {
-    res = await fetch(env('ANTHROPIC_API_URL', 'https://api.anthropic.com/v1/messages'), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
-      body: JSON.stringify({
-        model: env('ANTHROPIC_MODEL', 'claude-sonnet-5-5'),
-        max_tokens: 1200,
-        system: SYSTEM,
-        tools: [TOOL],
-        tool_choice: { type: 'tool', name: 'registrar_comida' },
-        messages: [{ role: 'user', content }],
-      }),
-      signal: AbortSignal.timeout(45000),
-    });
-  } catch (e) {
-    console.error('[bocado] Error de conexión con la API:', e?.name || 'desconocido');
-    return fail(502, 'No se pudo contactar al servicio de análisis. Probá de nuevo.');
-  }
-
-  let data = null;
-  try { data = await res.json(); } catch { /* respuesta no JSON */ }
-  if (res.status !== 200) {
-    // Se registra solo el tipo de error, nunca la clave ni la imagen.
-    const type = String(data?.error?.type || 'desconocido').replace(/[^a-z_]/g, '');
-    console.error(`[bocado] La API respondió ${res.status} (${type})`);
-    if (res.status === 429 || res.status === 529) return fail(503, 'El servicio de análisis está saturado. Probá en un minuto.');
-    if (res.status === 400) return fail(422, 'No se pudo analizar esa imagen. Probá con otra foto.');
-    return fail(502, 'El servicio de análisis falló. Probá de nuevo.');
-  }
-
-  const block = Array.isArray(data?.content) ? data.content.find((b) => b?.type === 'tool_use' && b?.name === 'registrar_comida') : null;
-  const out = block?.input;
-  if (!out || typeof out !== 'object') {
-    console.error('[bocado] Respuesta de la API sin tool_use');
-    return fail(502, 'La respuesta del análisis no fue válida. Probá de nuevo.');
-  }
+  const r = await callClaude({ system: SYSTEM, tool: TOOL, content, maxTokens: 1200, label: 'análisis' });
+  if (r.error) return r.error;
+  const out = r.input;
 
   const items = (Array.isArray(out.items) ? out.items : []).slice(0, 15)
     .filter((it) => it && typeof it === 'object')

@@ -16,6 +16,12 @@ function png(w, h) {
   return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
 }
 
+const F = `${BASE}/api/food`;
+const P = `${BASE}/api/plan`;
+const SAME = { 'Sec-Fetch-Site': 'same-origin' };
+const META = { kcal: 1900, p: 130, c: 200, f: 60, comidas: 3 };
+
+// [nombre, init, status esperado, url (por defecto analyze)]
 const cases = [
   ['GET → 405', { method: 'GET' }, 405],
   ['Origen ajeno → 403', { method: 'POST', headers: { ...J, Origin: 'https://evil.example' }, body: JSON.stringify({ text: 'dos empanadas' }) }, 403],
@@ -26,11 +32,26 @@ const cases = [
   ['Imagen enorme → 413', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ image: png(5000, 40).toString('base64') }) }, 413],
   ['Texto OK → 200', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ text: 'dos empanadas de carne', meal: 'cena' }) }, 200],
   ['PNG OK → 200', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ image: png(64, 64).toString('base64'), meal: 'almuerzo' }) }, 200],
+  // Código de barras
+  ['food: POST → 405', { method: 'POST', headers: ORIGIN }, 405, F],
+  ['food: otro sitio → 403', { headers: { 'Sec-Fetch-Site': 'cross-site' } }, 403, `${F}?code=7790000000001`],
+  ['food: código inválido → 400', { headers: SAME }, 400, `${F}?code=12ab`],
+  ['food: inyección en código → 400', { headers: SAME }, 400, `${F}?code=7790000000001/../../x`],
+  ['food: no existe → 404', { headers: SAME }, 404, `${F}?code=7790000000002`],
+  ['food: OK → 200', { headers: SAME }, 200, `${F}?code=7790000000001`],
+  // Plan de comidas
+  ['plan: GET → 405', { method: 'GET' }, 405, P],
+  ['plan: origen ajeno → 403', { method: 'POST', headers: { ...J, Origin: 'https://evil.example' }, body: JSON.stringify(META) }, 403, P],
+  ['plan: meta inválida → 400', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ ...META, kcal: 100 }) }, 400, P],
+  ['plan: comidas inválidas → 400', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ ...META, comidas: 9 }) }, 400, P],
+  ['plan: kcal como texto → 400', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ ...META, kcal: '1900' }) }, 400, P],
+  ['plan: cuerpo enorme → 413', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ ...META, preferencias: 'x'.repeat(5000) }) }, 413, P],
+  ['plan: OK → 200', { method: 'POST', headers: { ...J, ...ORIGIN }, body: JSON.stringify({ ...META, preferencias: 'sin lactosa' }) }, 200, P],
 ];
 
 let failed = 0;
-for (const [name, init, expected] of cases) {
-  const r = await fetch(U, init);
+for (const [name, init, expected, url = U] of cases) {
+  const r = await fetch(url, init);
   const ok = r.status === expected;
   if (!ok) failed++;
   console.log(`${ok ? '✔' : '✘'} ${name} (recibido ${r.status})`);

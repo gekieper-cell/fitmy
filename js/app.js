@@ -1,6 +1,6 @@
 /* Bocado — contador de calorías y macros con análisis de fotos por IA.
  * Los datos se guardan solo en el dispositivo (localStorage).
- * Las fotos se envían a api/analyze.php para estimarlas y no se guardan.
+ * Las fotos se envían a api/analyze para estimarlas y no se guardan.
  */
 'use strict';
 
@@ -8,6 +8,8 @@
   const CONFIG = {
     appName: 'Bocado',
     apiUrl: 'api/analyze',
+    foodUrl: 'api/food',
+    planUrl: 'api/plan',
     storageKey: 'bocado.v1',
     maxImageSide: 1280,
     jpegQuality: 0.82,
@@ -104,7 +106,8 @@
 
   /* ---------------- Estado y almacenamiento ---------------- */
   let storageOk = true;
-  const emptyState = () => ({ v: 1, profile: null, targets: null, days: {}, recents: [] });
+  const emptyState = () => ({ v: 1, profile: null, targets: null, days: {}, recents: [], weights: [], water: {}, fast: { start: null, goal: 16, log: [] }, plan: null });
+  const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
   function load() {
     try {
       const raw = localStorage.getItem(CONFIG.storageKey);
@@ -137,7 +140,7 @@
       p: num(it.p, 0, 500),
       c: num(it.c, 0, 800),
       f: num(it.f, 0, 400),
-      src: ['foto', 'texto', 'manual', 'reciente'].includes(it.src) ? it.src : 'manual',
+      src: ['foto', 'texto', 'manual', 'reciente', 'codigo', 'plan'].includes(it.src) ? it.src : 'manual',
       ts: Number.isFinite(it.ts) ? it.ts : Date.now(),
     };
   }
@@ -168,6 +171,39 @@
       }
     }
     if (Array.isArray(s.recents)) out.recents = s.recents.map(cleanItem).filter(Boolean).slice(0, CONFIG.maxRecents);
+    if (Array.isArray(s.weights)) {
+      const byDay = new Map();
+      for (const w of s.weights) if (w && DAY_RE.test(w.d) && num(w.kg, 0, 300) >= 30) byDay.set(w.d, Math.round(num(w.kg, 30, 300) * 10) / 10);
+      out.weights = [...byDay].sort((a, b) => (a[0] < b[0] ? -1 : 1)).slice(-730).map(([d, kg]) => ({ d, kg }));
+    }
+    if (s.water && typeof s.water === 'object') {
+      for (const [k, v] of Object.entries(s.water)) if (DAY_RE.test(k) && num(v, 0, 10000) > 0) out.water[k] = Math.round(num(v, 0, 10000));
+    }
+    if (s.fast && typeof s.fast === 'object') {
+      const f = s.fast, now = Date.now(), week = 7 * 864e5;
+      out.fast = {
+        start: Number.isFinite(f.start) && f.start <= now && f.start > now - week ? f.start : null,
+        goal: [16, 18, 20].includes(f.goal) ? f.goal : 16,
+        log: (Array.isArray(f.log) ? f.log : []).filter((x) => x && Number.isFinite(x.s) && Number.isFinite(x.e) && x.e > x.s && x.e - x.s < week).slice(-60).map((x) => ({ s: x.s, e: x.e })),
+      };
+    }
+    if (s.plan && typeof s.plan === 'object' && Array.isArray(s.plan.meals)) {
+      const pl = s.plan;
+      const meals = pl.meals.slice(0, 6).map((m) => {
+        const it = m && cleanItem({ ...m, src: 'plan', portion: '' });
+        return it && { ...it, ingredients: (Array.isArray(m.ingredients) ? m.ingredients : []).slice(0, 12).map((x) => String(x).slice(0, 80)), steps: String(m.steps || '').slice(0, 400) };
+      }).filter(Boolean);
+      if (meals.length) out.plan = {
+        d: DAY_RE.test(pl.d) ? pl.d : todayKey(),
+        n: [3, 4, 5].includes(pl.n) ? pl.n : 4,
+        prefs: String(pl.prefs || '').slice(0, 200),
+        note: String(pl.note || '').slice(0, 240),
+        meals,
+        shopping: (Array.isArray(pl.shopping) ? pl.shopping : []).slice(0, 40).filter((x) => x && typeof x.t === 'string').map((x) => ({ t: x.t.slice(0, 80), done: !!x.done })),
+      };
+    }
+    // Datos de antes de v1.3 (sin historial): el peso del perfil es el actual, así un peso con fecha vieja no lo pisa.
+    if (out.profile && !Array.isArray(s.weights)) out.weights = [{ d: todayKey(), kg: out.profile.weight }];
     if (out.profile && !out.targets) out.targets = calcTargets(out.profile);
     return out;
   }
@@ -216,11 +252,25 @@
     state.recents = [it, ...state.recents.filter((r) => r.name.toLowerCase() + '|' + r.portion.toLowerCase() !== key)].slice(0, CONFIG.maxRecents);
   }
 
+  /** Guarda un peso del día. Si es el más reciente, actualiza el perfil y recalcula la meta (salvo metas a mano). */
+  function recordWeight(kg, d = todayKey()) {
+    state.weights = [...state.weights.filter((w) => w.d !== d), { d, kg }].sort((a, b) => (a.d < b.d ? -1 : 1)).slice(-730);
+    const last = state.weights[state.weights.length - 1];
+    if (state.profile && last.d === d && state.profile.weight !== kg) {
+      state.profile = { ...state.profile, weight: kg };
+      if (!state.targets.manual) state.targets = calcTargets(state.profile);
+    }
+  }
+  const fmtKg = (n) => (Math.round(n * 10) / 10).toLocaleString('es-AR');
+
   /* ---------------- Render principal ---------------- */
+  let fastTick = null;
   function render() {
+    clearInterval(fastTick);
     $app.replaceChildren();
     if (!state.profile) { $app.append(renderWelcome()); return; }
-    $app.append(ui.tab === 'ajustes' ? renderSettings() : renderToday(), renderTabbar());
+    const screens = { hoy: renderToday, plan: renderPlan, progreso: renderProgress, ajustes: renderSettings };
+    $app.append((screens[ui.tab] || renderToday)(), renderTabbar());
   }
 
   function renderTabbar() {
@@ -230,7 +280,9 @@
     }, h('span', { class: 'ic', 'aria-hidden': 'true', text: ic }), label);
     return h('nav', { class: 'tabbar', 'aria-label': 'Navegación' },
       tab('hoy', '◎', 'Diario'),
+      tab('plan', '☷', 'Plan'),
       h('button', { class: 'fab', 'aria-label': 'Registrar comida', onclick: () => openAddSheet(mealByTime()) }, '📷'),
+      tab('progreso', '↗', 'Progreso'),
       tab('ajustes', '⚙︎', 'Ajustes'));
   }
 
@@ -294,7 +346,7 @@
 
     return h('main', { class: 'screen' },
       h('header', { class: 'topbar' }, h('div', { class: 'brand' }, h('span', { class: 'brand-dot', 'aria-hidden': 'true', text: 'b' }), CONFIG.appName), nav),
-      summary, empty, meals);
+      summary, isToday ? renderWaterCard(k) : null, isToday ? renderFastCard() : null, empty, meals);
   }
 
   /* ---------------- Bienvenida / perfil ---------------- */
@@ -365,6 +417,7 @@
       h('div', { class: 'card' }, profileForm(null, (profile) => {
         state.profile = profile;
         state.targets = calcTargets(profile);
+        recordWeight(profile.weight);
         save();
         render();
         window.scrollTo(0, 0);
@@ -426,6 +479,8 @@
           h('div', null, h('b', { text: 'Elegir de la galería' }), h('div', { class: 'small muted', text: 'Usá una foto que ya tengas' })), fileInput(false)),
         h('button', { class: 'choice', type: 'button', onclick: () => openTextSheet(sel.value) }, h('span', { class: 'ci', 'aria-hidden': 'true', text: '✍️' }),
           h('div', null, h('b', { text: 'Describir lo que comí' }), h('div', { class: 'small muted', text: 'Ej.: "2 empanadas de carne y una coca zero"' }))),
+        h('button', { class: 'choice', type: 'button', onclick: () => openBarcodeSheet(sel.value) }, h('span', { class: 'ci', 'aria-hidden': 'true', text: '🏷️' }),
+          h('div', null, h('b', { text: 'Código de barras' }), h('div', { class: 'small muted', text: 'Productos envasados' }))),
         h('button', { class: 'choice', type: 'button', onclick: () => openReview({ items: [{ name: '', portion: '', kcal: 0, p: 0, c: 0, f: 0 }] }, sel.value, 'manual') },
           h('span', { class: 'ci', 'aria-hidden': 'true', text: '✏️' }),
           h('div', null, h('b', { text: 'Cargar a mano' }), h('div', { class: 'small muted', text: 'Si ya sabés los valores' })))),
@@ -598,14 +653,14 @@
     drawList(); drawFactor(); drawTotals();
     const conf = result.confidence && ['alta', 'media', 'baja'].includes(result.confidence) ? result.confidence : null;
     const isAI = src === 'foto' || src === 'texto';
-    openSheet(isAI ? 'Revisá la estimación' : 'Cargar comida', h('div', null,
+    openSheet(isAI ? 'Revisá la estimación' : src === 'codigo' ? 'Revisá el producto' : 'Cargar comida', h('div', null,
       result.preview ? h('img', { class: 'preview', src: result.preview, alt: 'Foto de la comida', style: { maxHeight: '170px', marginBottom: '12px' } }) : null,
       mealChips(sel, drawTotals),
       conf ? h('div', { style: { marginBottom: '6px' } }, h('span', { class: `badge ${conf}`, text: `Confianza ${conf}` })) : null,
       result.note ? h('div', { class: 'note', text: result.note }) : null,
       list,
       h('button', { class: 'btn ghost', type: 'button', onclick: () => { rows.push({ name: '', portion: '', kcal: 0, p: 0, c: 0, f: 0 }); drawList(); drawTotals(); } }, '+ Agregar otro alimento'),
-      isAI ? h('div', null, h('div', { class: 'section-lbl', text: 'Ajustar porción total' }), factorWrap) : null,
+      isAI || src === 'codigo' ? h('div', null, h('div', { class: 'section-lbl', text: 'Ajustar porción total' }), factorWrap) : null,
       totalBox,
       saveBtn,
       isAI ? h('p', { class: 'small muted center', text: 'Es una estimación aproximada. Corregí lo que haga falta antes de guardar.' }) : null));
@@ -635,6 +690,292 @@
           if (!state.days[ui.day].length) delete state.days[ui.day];
           save(); closeSheet(); toast('Registro eliminado');
         } }, 'Eliminar'))));
+  }
+
+  /* ---------------- Agua ---------------- */
+  /** Meta orientativa: 35 ml por kg, redondeada a 250 ml, entre 1,5 y 4 litros. */
+  const waterGoal = () => clamp(Math.round((state.profile.weight * 35) / 250) * 250, 1500, 4000);
+  function renderWaterCard(k) {
+    const ml = state.water[k] || 0, goal = waterGoal();
+    const add = (d) => {
+      const v = clamp(ml + d, 0, 10000);
+      if (v) state.water[k] = v; else delete state.water[k];
+      save(); render();
+    };
+    return h('section', { class: 'card', 'aria-label': 'Agua' },
+      h('div', { class: 'meal-head' },
+        h('div', { class: 'meal-title' }, h('span', { class: 'meal-icon', 'aria-hidden': 'true', text: '💧' }),
+          h('div', null, h('h3', { text: 'Agua' }), h('div', { class: 'small muted', text: `${fmt(ml)} de ${fmt(goal)} ml` }))),
+        h('div', { class: 'mini-btns' },
+          h('button', { class: 'add-btn', 'aria-label': 'Restar 250 ml', disabled: !ml, onclick: () => add(-250) }, '−'),
+          h('button', { class: 'add-btn', 'aria-label': 'Sumar un vaso de 250 ml', onclick: () => add(250) }, '+ 250 ml'))),
+      h('div', { class: 'meter water', role: 'img', 'aria-label': `${fmt(ml)} de ${fmt(goal)} mililitros` }, h('i', { style: { width: `${clamp((ml / goal) * 100, 0, 100)}%` } })));
+  }
+
+  /* ---------------- Ayuno intermitente ---------------- */
+  function fmtDur(ms) { const m = Math.max(0, Math.floor(ms / 60000)); return `${Math.floor(m / 60)} h ${pad(m % 60)} min`; }
+  function renderFastCard() {
+    const f = state.fast;
+    const status = h('div', { class: 'small muted' });
+    const bar = h('i');
+    let body;
+    if (f.start) {
+      const goalMs = f.goal * 36e5;
+      const upd = () => {
+        const el = Date.now() - f.start;
+        status.textContent = el >= goalMs ? `¡Meta cumplida! Llevás ${fmtDur(el)}` : `${fmtDur(el)} · faltan ${fmtDur(goalMs - el)}`;
+        bar.style.width = `${clamp((el / goalMs) * 100, 0, 100)}%`;
+      };
+      upd();
+      fastTick = setInterval(upd, 30000);
+      const end = new Date(f.start + goalMs).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' });
+      body = [
+        h('div', { class: 'meter fast' }, bar),
+        h('div', { class: 'small muted', text: `Ayuno ${f.goal}:${24 - f.goal} · termina a las ${end}` }),
+        h('button', { class: 'btn secondary', onclick: () => {
+          const dur = Date.now() - f.start;
+          state.fast = { ...f, start: null, log: [...f.log, { s: f.start, e: Date.now() }].slice(-60) };
+          save(); render(); toast(`Ayuno terminado: ${fmtDur(dur)}`);
+        } }, 'Terminar ayuno'),
+      ];
+    } else {
+      const last = f.log[f.log.length - 1];
+      status.textContent = last ? `Último ayuno: ${fmtDur(last.e - last.s)}` : 'Empezalo cuando termines tu última comida.';
+      body = [
+        h('div', { class: 'chips', role: 'group', 'aria-label': 'Protocolo de ayuno' }, [16, 18, 20].map((g) => h('button', {
+          type: 'button', class: 'chip', 'aria-pressed': String(f.goal === g),
+          onclick: () => { state.fast = { ...f, goal: g }; save(); render(); },
+        }, `${g}:${24 - g}`))),
+        h('button', { class: 'btn primary', onclick: () => { state.fast = { ...f, start: Date.now() }; save(); render(); toast('Ayuno iniciado'); } }, 'Empezar ayuno'),
+        h('p', { class: 'small muted', style: { margin: 0 }, text: 'Si tenés diabetes, estás embarazada o tenés otra condición de salud, consultá antes con un profesional.' }),
+      ];
+    }
+    return h('section', { class: 'card', 'aria-label': 'Ayuno intermitente' },
+      h('div', { class: 'meal-title' }, h('span', { class: 'meal-icon', 'aria-hidden': 'true', text: '⏱️' }),
+        h('div', null, h('h3', { text: 'Ayuno intermitente' }), status)),
+      h('div', { class: 'stack', style: { marginTop: '10px' } }, body));
+  }
+
+  /* ---------------- Progreso ---------------- */
+  function weightChart(ws) {
+    const W = 320, H = 140, P = 12;
+    const t0 = parseKey(ws[0].d).getTime(), span = Math.max(1, parseKey(ws[ws.length - 1].d).getTime() - t0);
+    const kgs = ws.map((w) => w.kg);
+    const lo = Math.min(...kgs) - 0.5, hi = Math.max(...kgs) + 0.5;
+    const pts = ws.map((w) => [P + ((parseKey(w.d).getTime() - t0) / span) * (W - 2 * P), P + ((hi - w.kg) / (hi - lo)) * (H - 2 * P)]);
+    const el = svg('svg', { viewBox: `0 0 ${W} ${H}`, class: 'wchart', role: 'img', 'aria-label': `Peso: de ${fmtKg(kgs[0])} a ${fmtKg(kgs[kgs.length - 1])} kg` });
+    el.append(svg('polyline', { class: 'line', points: pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' '), fill: 'none', 'stroke-width': 2.5, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+    for (const [x, y] of pts) el.append(svg('circle', { class: 'pt', cx: x.toFixed(1), cy: y.toFixed(1), r: 3 }));
+    return el;
+  }
+
+  function renderProgress() {
+    const ws = state.weights.slice(-90);
+    const first = ws[0], last = ws[ws.length - 1];
+    let weightSub = 'Todavía no cargaste ningún peso.';
+    if (last) {
+      const delta = last.kg - first.kg;
+      weightSub = `${fmtKg(last.kg)} kg` + (ws.length > 1 ? ` · ${delta > 0 ? '+' : ''}${fmtKg(delta)} kg desde ${dateLabel(first.d).toLowerCase()}` : '');
+    }
+    const tg = state.targets;
+    const days = Array.from({ length: 7 }, (_, i) => shiftKey(todayKey(), i - 6));
+    const kc = days.map((d) => totals(dayItems(d)).kcal);
+    const logged = kc.filter((x) => x > 0);
+    const avg = logged.length ? logged.reduce((a, b) => a + b, 0) / logged.length : 0;
+    const max = Math.max(tg.kcal, ...kc) || 1;
+    const bars = h('div', { class: 'bars', role: 'img', 'aria-label': `Calorías de los últimos 7 días, promedio ${fmt(avg)} kcal` },
+      days.map((d, i) => h('div', { class: 'bar-col' + (kc[i] > tg.kcal * 1.05 ? ' over' : '') },
+        h('div', { class: 'bar-track' }, h('i', { style: { height: `${(kc[i] / max) * 100}%` } })),
+        h('span', { class: 'small muted', text: parseKey(d).toLocaleDateString('es-AR', { weekday: 'narrow' }).toUpperCase() }))));
+    return h('main', { class: 'screen' },
+      h('header', { class: 'topbar' }, h('h1', { text: 'Progreso' })),
+      h('section', { class: 'card', 'aria-label': 'Peso' },
+        h('div', { class: 'meal-head' },
+          h('div', null, h('h3', { text: 'Peso' }), h('div', { class: 'small muted', text: weightSub })),
+          h('button', { class: 'add-btn', onclick: () => openWeightSheet() }, '+ Peso')),
+        ws.length > 1 ? weightChart(ws) : h('p', { class: 'small muted', text: ws.length ? 'Cargá otro peso para ver la evolución.' : 'Pesate siempre en las mismas condiciones (por ejemplo, a la mañana) para comparar mejor.' })),
+      h('section', { class: 'card', 'aria-label': 'Calorías de la semana' },
+        h('h3', { text: 'Calorías de la semana' }),
+        h('div', { class: 'small muted', text: logged.length ? `Promedio ${fmt(avg)} kcal por día registrado (${logged.length} de 7) · meta ${fmt(tg.kcal)}` : 'Sin registros en los últimos 7 días.' }),
+        bars),
+      ws.length ? h('section', { class: 'card', 'aria-label': 'Historial de peso' },
+        h('h3', { text: 'Historial' }),
+        h('ul', { class: 'items' }, ws.slice(-10).reverse().map((w) => h('li', null,
+          h('button', { class: 'item', onclick: () => openWeightSheet(w) },
+            h('div', { class: 'grow' }, h('div', { class: 'nm', text: dateLabel(w.d) })),
+            h('span', { class: 'kc', text: `${fmtKg(w.kg)} kg` })))))) : null,
+      h('p', { class: 'small muted center', text: 'Para traer el peso de tu balanza vía Apple Salud, usá "Pegar peso de Apple Salud" en Ajustes.' }));
+  }
+
+  function openWeightSheet(w) {
+    const isEdit = !!(w && w.d);
+    const d = { kg: isEdit ? String(w.kg).replace('.', ',') : '', day: isEdit ? w.d : todayKey() };
+    const kgIn = h('input', { class: 'input', inputmode: 'decimal', placeholder: 'kg', value: d.kg, 'aria-label': 'Peso en kilogramos', oninput: (e) => { d.kg = e.target.value; } });
+    const dayIn = h('input', { class: 'input', type: 'date', value: d.day, max: todayKey(), disabled: isEdit, 'aria-label': 'Fecha', oninput: (e) => { d.day = e.target.value; } });
+    openSheet(isEdit ? 'Editar peso' : 'Registrar peso', h('div', { class: 'stack' },
+      h('label', { class: 'field' }, h('span', { text: 'Peso (kg)' }), kgIn),
+      h('label', { class: 'field' }, h('span', { text: 'Fecha' }), dayIn),
+      h('button', { class: 'btn primary', onclick: () => {
+        const kg = parseWeight(d.kg);
+        if (kg === null) { toast('Ingresá un peso entre 30 y 300 kg.'); return; }
+        if (!DAY_RE.test(d.day) || d.day > todayKey()) { toast('Elegí una fecha válida.'); return; }
+        const before = state.targets.kcal;
+        recordWeight(kg, d.day);
+        save(); closeSheet();
+        toast(state.targets.kcal !== before ? `Peso guardado. Nueva meta: ${fmt(state.targets.kcal)} kcal` : 'Peso guardado');
+      } }, 'Guardar'),
+      isEdit ? h('button', { class: 'btn danger', onclick: () => { state.weights = state.weights.filter((x) => x.d !== w.d); save(); closeSheet(); toast('Peso eliminado'); } }, 'Eliminar') : null));
+    if (!isEdit) setTimeout(() => kgIn.focus(), 250);
+  }
+
+  /* ---------------- Plan de comidas con IA ---------------- */
+  const mealOf = (id) => MEALS.find((m) => m.id === id) || MEALS[MEALS.length - 1];
+  function renderPlan() {
+    const pl = state.plan, tg = state.targets;
+    const opts = { n: pl ? pl.n : 4, prefs: pl ? pl.prefs : '' };
+    const nWrap = h('div', { class: 'chips', role: 'group', 'aria-label': 'Comidas por día' });
+    const drawN = () => nWrap.replaceChildren(...[3, 4, 5].map((n) => h('button', {
+      type: 'button', class: 'chip', 'aria-pressed': String(opts.n === n), onclick: () => { opts.n = n; drawN(); },
+    }, `${n} comidas`)));
+    drawN();
+    const form = h('section', { class: 'card', 'aria-label': 'Generar plan' },
+      h('div', { class: 'small muted', text: `Tu meta: ${fmt(tg.kcal)} kcal · P ${fmt(tg.p)} g · C ${fmt(tg.c)} g · G ${fmt(tg.f)} g` }),
+      h('div', { class: 'field', style: { marginTop: '10px' } }, h('span', { text: 'Comidas por día', 'aria-hidden': 'true' }), nWrap),
+      h('label', { class: 'field' }, h('span', { text: 'Preferencias (opcional)' }),
+        h('input', { class: 'input', maxlength: 200, value: opts.prefs, placeholder: 'Ej.: vegetariano, sin lactosa, no me gusta el pescado', 'aria-label': 'Preferencias', oninput: (e) => { opts.prefs = e.target.value; } })),
+      h('button', { class: 'btn primary', onclick: () => generatePlan(opts) }, pl ? 'Generar otro plan' : 'Generar plan con IA'));
+
+    let view = null;
+    if (pl) {
+      const t = totals(pl.meals);
+      view = [
+        h('div', { class: 'section-lbl', text: pl.d === todayKey() ? 'Plan de hoy' : `Plan del ${dateLabel(pl.d).toLowerCase()}` }),
+        pl.note ? h('div', { class: 'note', text: pl.note }) : null,
+        pl.meals.map((m) => h('section', { class: 'card', 'aria-label': m.name },
+          h('div', { class: 'meal-head' },
+            h('div', { class: 'meal-title' }, h('span', { class: 'meal-icon', 'aria-hidden': 'true', text: mealOf(m.meal).icon }),
+              h('div', null, h('h3', { text: m.name }), h('div', { class: 'small muted', text: `${mealOf(m.meal).label} · ${fmt(m.kcal)} kcal · P ${fmt(m.p)} · C ${fmt(m.c)} · G ${fmt(m.f)}` }))),
+            h('button', { class: 'add-btn', 'aria-label': `Agregar ${m.name} al diario de hoy`, onclick: () => {
+              addItems(todayKey(), [{ ...m, portion: '1 porción del plan', src: 'plan' }]);
+              toast(`${m.name}: agregado al diario de hoy`);
+            } }, '+ Diario')),
+          m.ingredients.length ? h('ul', { class: 'ing' }, m.ingredients.map((i) => h('li', { text: i }))) : null,
+          m.steps ? h('p', { class: 'small muted', style: { marginBottom: 0 }, text: m.steps }) : null)),
+        h('p', { class: 'small muted center', text: `Total del plan: ${fmt(t.kcal)} kcal · P ${fmt(t.p)} · C ${fmt(t.c)} · G ${fmt(t.f)} g` }),
+        pl.shopping.length ? h('section', { class: 'card', 'aria-label': 'Lista de compras' },
+          h('h3', { text: 'Lista de compras' }),
+          h('ul', { class: 'checklist' }, pl.shopping.map((it, i) => h('li', null, h('label', null,
+            h('input', { type: 'checkbox', checked: it.done, onchange: (e) => { pl.shopping[i] = { ...it, done: e.target.checked }; save(); } }),
+            h('span', { text: it.t })))))) : null,
+        h('p', { class: 'small muted center', text: 'Plan orientativo generado por IA. Revisá los ingredientes si tenés alergias o intolerancias.' }),
+      ];
+    }
+    return h('main', { class: 'screen' }, h('header', { class: 'topbar' }, h('h1', { text: 'Plan de comidas' })), form, view);
+  }
+
+  async function generatePlan(opts) {
+    if (!navigator.onLine) { toast('Necesitás conexión para generar un plan.'); return; }
+    const ctrl = new AbortController();
+    inflight = ctrl;
+    const timer = setTimeout(() => ctrl.abort(), CONFIG.requestTimeoutMs);
+    openSheet('Armando tu plan…', h('div', { class: 'analyzing' }, h('div', { class: 'spinner', 'aria-hidden': 'true' }),
+      h('div', { class: 'muted', text: 'La IA arma comidas que cuadren con tu meta…' })),
+    { persistent: true, onClose: () => { if (inflight === ctrl) { inflight = null; ctrl.abort(); } } });
+    try {
+      const tg = state.targets;
+      const res = await fetch(CONFIG.planUrl, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: ctrl.signal, credentials: 'same-origin', cache: 'no-store',
+        body: JSON.stringify({ kcal: Math.round(tg.kcal), p: Math.round(tg.p), c: Math.round(tg.c), f: Math.round(tg.f), comidas: opts.n, preferencias: opts.prefs.trim() || undefined }),
+      });
+      let data = null;
+      try { data = await res.json(); } catch (_) { /* no JSON */ }
+      if (!res.ok) throw new Error((data && data.error) || `Error del servidor (${res.status}).`);
+      if (!data || !Array.isArray(data.comidas)) throw new Error('Respuesta inesperada del servidor.');
+      if (inflight !== ctrl) return;
+      const plan = sanitizeState({ plan: {
+        d: todayKey(), n: opts.n, prefs: opts.prefs.trim(), note: data.nota,
+        meals: data.comidas.map((m) => ({ meal: m.momento, name: m.nombre, kcal: m.kcal, p: m.proteina, c: m.carbohidratos, f: m.grasas, ingredients: m.ingredientes, steps: m.preparacion })),
+        shopping: (Array.isArray(data.lista_compras) ? data.lista_compras : []).map((t) => ({ t: String(t), done: false })),
+      } }).plan;
+      if (!plan) throw new Error('El plan vino vacío. Probá de nuevo.');
+      state.plan = plan;
+      save(); closeSheet(); toast('Plan listo');
+    } catch (e) {
+      if (inflight !== ctrl) return;
+      closeSheet();
+      toast(e.name === 'AbortError' ? 'Tardó demasiado. Probá de nuevo.' : (e.message || 'No se pudo generar el plan.'), 4000);
+    } finally {
+      clearTimeout(timer);
+      if (inflight === ctrl) inflight = null;
+    }
+  }
+
+  /* ---------------- Código de barras (Open Food Facts) ---------------- */
+  function openBarcodeSheet(mealId) {
+    const sel = { value: mealId };
+    const codeIn = h('input', { class: 'input', inputmode: 'numeric', maxlength: 14, autocomplete: 'off', placeholder: 'Ej.: 7790000000000', 'aria-label': 'Número del código de barras' });
+    const go = () => lookupBarcode(codeIn.value.replace(/\D/g, ''), sel.value);
+    codeIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+    // Safari en iOS no tiene BarcodeDetector: ahí se escribe el número.
+    const canScan = 'BarcodeDetector' in window && navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function';
+    openSheet('Código de barras', h('div', { class: 'stack' },
+      mealChips(sel),
+      canScan ? h('button', { class: 'btn secondary', type: 'button', onclick: () => scanBarcode(sel.value) }, '📷 Escanear con la cámara')
+        : h('p', { class: 'small muted', style: { margin: 0 }, text: 'Escribí los números que aparecen debajo de las barras del envase.' }),
+      h('label', { class: 'field' }, h('span', { text: 'Número del código' }), codeIn),
+      h('button', { class: 'btn primary', type: 'button', onclick: go }, 'Buscar producto'),
+      h('p', { class: 'small muted center', text: 'Datos de Open Food Facts, una base abierta y colaborativa. Controlalos con la etiqueta.' })));
+    if (!canScan) setTimeout(() => codeIn.focus(), 250);
+  }
+
+  async function scanBarcode(mealId) {
+    let stream, detector;
+    try {
+      detector = new window.BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e'] });
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+    } catch (_) { toast('No se pudo abrir la cámara. Escribí el número a mano.'); return; }
+    let stopped = false;
+    const stop = () => { stopped = true; stream.getTracks().forEach((t) => t.stop()); };
+    const video = h('video', { class: 'preview', playsinline: true, muted: true, autoplay: true, 'aria-label': 'Vista de la cámara' });
+    video.srcObject = stream;
+    openSheet('Escaneando…', h('div', null, video, h('p', { class: 'small muted center', text: 'Apuntá al código de barras del envase.' })),
+      { onClose: stop });
+    while (!stopped) {
+      try {
+        const found = (await detector.detect(video)).find((b) => /^\d{8,14}$/.test(b.rawValue));
+        if (found) { stop(); lookupBarcode(found.rawValue, mealId); return; }
+      } catch (_) { /* cuadro no listo todavía */ }
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+
+  async function lookupBarcode(code, mealId) {
+    if (!/^\d{8,14}$/.test(code)) { toast('El código tiene entre 8 y 14 números.'); return; }
+    if (!navigator.onLine) { toast('Necesitás conexión para buscar el producto.'); return; }
+    openSheet('Buscando…', h('div', { class: 'analyzing' }, h('div', { class: 'spinner', 'aria-hidden': 'true' }), h('div', { class: 'muted', text: 'Buscando el producto…' })));
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 15000);
+    try {
+      const res = await fetch(`${CONFIG.foodUrl}?code=${code}`, { credentials: 'same-origin', cache: 'no-store', signal: ctrl.signal });
+      let d = null;
+      try { d = await res.json(); } catch (_) { /* no JSON */ }
+      if (!res.ok) throw new Error((d && d.error) || `Error del servidor (${res.status}).`);
+      if (!d || !d.por100) throw new Error('Respuesta inesperada del servidor.');
+      const hasServing = d.porcion_g >= 1;
+      const k = (hasServing ? d.porcion_g : 100) / 100, n = d.por100;
+      openReview({
+        items: [{ name: [d.nombre, d.marca].filter(Boolean).join(' · ').slice(0, 80), portion: hasServing ? `1 porción (${fmt(d.porcion_g)} g)` : '100 g',
+          kcal: n.kcal * k, p: n.proteina * k, c: n.carbohidratos * k, f: n.grasas * k }],
+        note: `Valores ${hasServing ? 'por porción según el envase' : 'cada 100 g'}. Si comiste otra cantidad, usá los multiplicadores o editá los números.`,
+      }, mealId, 'codigo');
+    } catch (e) {
+      openSheet('Código de barras', h('div', { class: 'stack' },
+        h('p', { text: e.name === 'AbortError' ? 'La búsqueda tardó demasiado. Probá de nuevo.' : (e.message || 'No se pudo buscar el producto.') }),
+        h('button', { class: 'btn primary', onclick: () => openBarcodeSheet(mealId) }, 'Probar otro código'),
+        h('button', { class: 'btn secondary', onclick: () => openReview({ items: [{ name: '', portion: '', kcal: 0, p: 0, c: 0, f: 0 }] }, mealId, 'manual') }, 'Cargar a mano')));
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /* ---------------- Ajustes ---------------- */
@@ -700,6 +1041,7 @@
     openSheet('Editar perfil', profileForm(initial || state.profile, (profile) => {
       state.profile = profile;
       state.targets = calcTargets(profile);
+      recordWeight(profile.weight);
       save(); closeSheet(); toast('Perfil y meta actualizados');
     }, 'Guardar'));
   }

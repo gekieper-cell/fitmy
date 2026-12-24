@@ -1,4 +1,4 @@
-// Servidor de desarrollo local que emula Vercel: sirve los estáticos y ejecuta api/analyze.mjs.
+// Servidor de desarrollo local que emula Vercel: sirve los estáticos y ejecuta las funciones de api/.
 // Uso:
 //   node scripts/dev.mjs                 → modo mock (sin clave): Claude y Redis simulados
 //   ANTHROPIC_API_KEY=sk-ant-... REAL=1 node scripts/dev.mjs   → llama a la API real de Claude
@@ -17,8 +17,21 @@ if (MOCK) {
   process.env.ANTHROPIC_API_URL = `http://localhost:${PORT}/__mock/anthropic`;
   process.env.UPSTASH_REDIS_REST_URL = `http://localhost:${PORT}/__mock/redis`;
   process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-token';
+  process.env.OFF_API_URL = `http://localhost:${PORT}/__mock/off`;
 }
-const api = await import(pathToFileURL(path.join(ROOT, 'api/analyze.mjs')).href); // file:// URL needed on Windows
+// file:// URL needed on Windows
+const load = (name) => import(pathToFileURL(path.join(ROOT, 'api', `${name}.mjs`)).href);
+const API = { analyze: await load('analyze'), food: await load('food'), plan: await load('plan') };
+
+const MOCK_PLAN = {
+  comidas: [
+    { momento: 'desayuno', nombre: 'Yogur con avena y banana', ingredientes: ['200 g de yogur natural', '40 g de avena', '1 banana'], preparacion: 'Mezclar todo en un bowl.', kcal: 380, proteina: 18, carbohidratos: 62, grasas: 7 },
+    { momento: 'almuerzo', nombre: 'Pollo grillado con arroz y ensalada', ingredientes: ['150 g de pechuga', '80 g de arroz crudo', 'lechuga y tomate', '1 cda de aceite'], preparacion: 'Grillar el pollo, hervir el arroz y armar la ensalada.', kcal: 620, proteina: 48, carbohidratos: 70, grasas: 15 },
+    { momento: 'cena', nombre: 'Tortilla de papa y verduras', ingredientes: ['2 huevos', '150 g de papa', 'cebolla y morrón'], preparacion: 'Cocinar las verduras, sumar los huevos batidos y dorar.', kcal: 480, proteina: 22, carbohidratos: 40, grasas: 24 },
+  ],
+  lista_compras: ['Yogur natural 200 g', 'Avena 40 g', 'Banana 1', 'Pechuga 150 g', 'Arroz 80 g', 'Lechuga, tomate', 'Huevos 2', 'Papa 150 g', 'Cebolla y morrón'],
+  nota: '[MOCK] Plan simulado para desarrollo.',
+};
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.json': 'application/json' };
 const redis = new Map();
@@ -35,8 +48,19 @@ http.createServer(async (req, res) => {
       const out = cmds.map(([op, k]) => (op === 'INCR' ? { result: (redis.set(k, (redis.get(k) || 0) + 1), redis.get(k)) } : { result: 1 }));
       res.writeHead(200, { 'content-type': 'application/json' }); return res.end(JSON.stringify(out));
     }
+    if (MOCK && url.pathname.startsWith('/__mock/off/api/v2/product/')) {
+      const code = url.pathname.split('/').pop();
+      res.writeHead(code === '7790000000001' ? 200 : 404, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify(code === '7790000000001'
+        ? { status: 1, product: { product_name: 'Galletitas de agua (MOCK)', brands: 'Marca X', serving_size: '30 g', serving_quantity: 30, nutriments: { 'energy-kcal_100g': 420, proteins_100g: 10, carbohydrates_100g: 70, fat_100g: 11 } } }
+        : { status: 0 }));
+    }
     if (MOCK && url.pathname === '/__mock/anthropic') {
       const body = JSON.parse((await readBody(req)).toString());
+      if (body.tool_choice?.name === 'plan_comidas') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ content: [{ type: 'tool_use', name: 'plan_comidas', input: MOCK_PLAN }] }));
+      }
       const hasImage = body.messages?.[0]?.content?.some((c) => c.type === 'image');
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ content: [{ type: 'tool_use', name: 'registrar_comida', input: {
@@ -47,7 +71,9 @@ http.createServer(async (req, res) => {
         confianza: 'media', nota: '[MOCK] Respuesta simulada para desarrollo.' } }] }));
     }
     // ---- Función ----
-    if (url.pathname === '/api/analyze') {
+    const fn = url.pathname.match(/^\/api\/(analyze|food|plan)$/);
+    if (fn) {
+      const api = API[fn[1]];
       const headers = new Headers();
       for (const [k, v] of Object.entries(req.headers)) headers.set(k, Array.isArray(v) ? v.join(',') : v);
       headers.set('x-real-ip', req.socket.remoteAddress || '127.0.0.1');

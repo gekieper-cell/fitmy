@@ -19,7 +19,7 @@ El usuario saca una foto de su comida o la describe en texto, una función serve
 ## Decisiones tomadas (no cambiar sin consultar)
 1. **Datos solo en el dispositivo**: `localStorage` (clave `bocado.v1`). Sin cuentas, sin login y sin base de datos de usuarios. Hay exportación, importación y borrado en Ajustes.
 2. **Las fotos no se guardan** en ningún lado. El cliente las reduce a 1280 px de lado máximo y las recodifica a JPEG, con lo que se eliminan los metadatos EXIF (incluido el GPS). El servidor tampoco las registra.
-3. **Alcance de la versión 1: calorías y macros.** Agua, ayuno, peso, coach con IA, código de barras y planes quedan fuera por ahora. Son posibles próximos pasos y se agregan solo si el dueño los pide.
+3. **Alcance (v1.3, pedido por el dueño el 24/12/2026):** calorías y macros, más peso y progreso, agua, ayuno intermitente, código de barras (Open Food Facts) y plan de comidas con IA. Siguen fuera: coach con IA, recetas guardadas, equipos/social y sincronización entre dispositivos. Se agregan solo si el dueño los pide.
 4. **IA vía proxy propio**: la clave de Anthropic vive solo en variables de entorno de Vercel y nunca en el cliente.
 5. **Sin build ni frameworks**: HTML, CSS y JS vanilla. Se despliega tal cual, con preset "Other" en Vercel.
 6. **CSP estricta**: nada de scripts ni estilos inline. Por eso el DOM se arma con el helper `h()` (sin `innerHTML`), y los estilos dinámicos van por `element.style`, que la CSP permite.
@@ -32,7 +32,10 @@ js/app.js               Toda la app (IIFE, sin módulos): estado, cálculo de me
 sw.js                   Service worker: caché de la interfaz; NUNCA cachea /api/
 manifest.webmanifest    PWA (standalone, íconos)
 icons/                  192, 512 y apple-touch-icon 180 (fondo opaco, sin transparencia)
-api/analyze.mjs         Función de Vercel (Node, exports POST/GET...) → API de Claude
+api/_lib.mjs            Compartido por las funciones: origen, límites (Redis), saneamiento, llamada a Claude
+api/analyze.mjs         Función: foto/texto → estimación de comida (Claude)
+api/food.mjs            Función: código de barras → producto de Open Food Facts (proxy, sin clave)
+api/plan.mjs            Función: meta del día → plan de comidas + lista de compras (Claude)
 vercel.json             Cabeceras de seguridad, maxDuration 60 s para la función
 scripts/dev.mjs         Servidor local que emula Vercel (+ mocks de Claude y Redis)
 scripts/test-api.mjs    Pruebas de humo de la API
@@ -42,7 +45,9 @@ LEEME.md                Guía de despliegue para el dueño
 
 ## Frontend (`js/app.js`)
 - **Estado** (`state`): `{ v, profile, targets, days: { 'AAAA-MM-DD': [item] }, recents: [item] }`.
-  - El objeto `item` tiene `{ id, meal, name, portion, kcal, p, c, f, src: 'foto'|'texto'|'manual'|'reciente', ts }`.
+  - El objeto `item` tiene `{ id, meal, name, portion, kcal, p, c, f, src: 'foto'|'texto'|'manual'|'reciente'|'codigo'|'plan', ts }`.
+  - Desde v1.3 también: `weights: [{ d, kg }]` (uno por día, máx. 730), `water: { 'AAAA-MM-DD': ml }`, `fast: { start, goal: 16|18|20, log: [{ s, e }] }` y `plan: { d, n, prefs, note, meals: [item + ingredients, steps], shopping: [{ t, done }] }`.
+  - `recordWeight()` guarda el peso; si es el más reciente, actualiza `profile.weight` y recalcula la meta (salvo metas a mano). Un estado viejo sin `weights` se migra con el peso del perfil fechado hoy.
   - Las comidas posibles (`meal`) son `desayuno`, `almuerzo`, `merienda`, `cena` y `snack`.
   - Todo lo que se carga o importa pasa por `sanitizeState()` y `cleanItem()`, que acotan rangos y tipos. Mantener eso para cualquier campo nuevo.
 - **Metas**: `calcTargets()` usa Mifflin-St Jeor multiplicado por el factor de actividad.
@@ -58,7 +63,13 @@ LEEME.md                Guía de despliegue para el dueño
 - **iOS**: inputs de 16 px para evitar el zoom, `viewport-fit=cover`, `env(safe-area-inset-*)`, `100dvh`, `capture="environment"` para la cámara.
 - La configuración está en `CONFIG` al principio de `app.js`. `apiUrl` es `'api/analyze'` (relativo).
 
-## Backend (`api/analyze.mjs`)
+## Backend (`api/`)
+Las tres funciones usan `api/_lib.mjs` (Vercel no publica como función los archivos que empiezan con `_`). Orden de controles: origen → clave → cuerpo → límites → llamada externa.
+- **`GET /api/food?code=`** (8–14 dígitos) → `{ nombre, marca, porcion, porcion_g, por100: { kcal, proteina, carbohidratos, grasas } }`. 404 si no existe. Consulta `world.openfoodfacts.org/api/v2/product/{code}` con User-Agent propio (OFF lo pide; límite de lectura 100/min). Límites `bocado:food:*` 60/10 min, 400/día por IP, 5000/día global.
+- **`POST /api/plan`** `{ kcal, p, c, f (números), comidas: 3|4|5, preferencias?: ≤200 }` → `{ comidas: [{ momento, nombre, ingredientes[], preparacion, kcal, proteina, carbohidratos, grasas }], lista_compras[], nota }`. Preferencias escapadas dentro de `<preferencias_usuario>`; herramienta forzada `plan_comidas`. Límites `bocado:plan:*` 3/10 min, 10/día por IP, 200/día global.
+- **Código de barras en iPhone**: Safari iOS no tiene `BarcodeDetector`, así que ahí se escribe el número; se escanea con la cámara solo donde el navegador lo soporta. Escanear en iOS exigiría ZXing en WASM y `'wasm-unsafe-eval'` en la CSP: consultar antes.
+
+### `api/analyze.mjs`
 **Contrato**:
 - **Request**: `POST /api/analyze` con `Content-Type: application/json` y cuerpo `{ image?: base64 (sin prefijo), media_type?, text?: string ≤ 300, meal?: string }`. Requiere al menos una imagen o un texto de 3 caracteres o más.
 - **Respuesta 200**: `{ items: [{ nombre, porcion, kcal, proteina, carbohidratos, grasas }], confianza: 'alta'|'media'|'baja', nota }`. Si no se detecta comida, `items` viene vacío y la `nota` lo explica.
@@ -83,8 +94,8 @@ LEEME.md                Guía de despliegue para el dueño
 
 **Variables de entorno**:
 - **Obligatoria**: `ANTHROPIC_API_KEY`.
-- **Opcionales**: `ANTHROPIC_MODEL`, `ALLOWED_ORIGINS`, `UPSTASH_REDIS_REST_URL` y `UPSTASH_REDIS_REST_TOKEN` (o `KV_REST_API_URL` y `KV_REST_API_TOKEN`), `RATE_LIMIT_REQUIRED`, `LIMIT_IP_10MIN`, `LIMIT_IP_DAY`, `LIMIT_GLOBAL_DAY`, `IP_HASH_SALT`.
-- **Solo para pruebas**: `ANTHROPIC_API_URL`. No configurarla en producción.
+- **Opcionales**: `ANTHROPIC_MODEL`, `ALLOWED_ORIGINS`, `UPSTASH_REDIS_REST_URL` y `UPSTASH_REDIS_REST_TOKEN` (o `KV_REST_API_URL` y `KV_REST_API_TOKEN`), `RATE_LIMIT_REQUIRED`, `LIMIT_IP_10MIN`, `LIMIT_IP_DAY`, `LIMIT_GLOBAL_DAY`, `LIMIT_FOOD_IP_10MIN`, `LIMIT_FOOD_IP_DAY`, `LIMIT_FOOD_GLOBAL_DAY`, `LIMIT_PLAN_IP_10MIN`, `LIMIT_PLAN_IP_DAY`, `LIMIT_PLAN_GLOBAL_DAY`, `IP_HASH_SALT`.
+- **Solo para pruebas**: `ANTHROPIC_API_URL` y `OFF_API_URL`. No configurarlas en producción.
 
 ## Desarrollo y pruebas
 ```bash
@@ -94,7 +105,7 @@ ANTHROPIC_API_KEY=sk-ant-... npm run dev:real   # contra la API real (tiene cost
 ```
 - No hay dependencias: no hace falta `npm install`.
 - Para probar la interfaz en iPhone conviene Playwright con `devices['iPhone 15']` y `devices['iPhone SE']`. Revisar que no haya errores de consola ni desborde horizontal, y que funcionen el modo oscuro y el flujo completo: alta → foto → revisión → guardar → editar → ajustes.
-- Antes de dar algo por terminado: `node --check` sobre `js/app.js`, `sw.js` y `api/analyze.mjs`, más `npm run test:api` en verde.
+- Antes de dar algo por terminado: `node --check` sobre `js/app.js`, `sw.js` y `api/*.mjs`, más `npm run test:api` en verde (cubre analyze, food y plan con mocks de Claude, Redis y Open Food Facts).
 - **Al cambiar cualquier archivo estático, subir `VERSION` en `sw.js`.** Si no, los iPhone con la app instalada siguen mostrando la versión vieja.
 
 ## Despliegue (Vercel)
@@ -107,7 +118,7 @@ ANTHROPIC_API_KEY=sk-ant-... npm run dev:real   # contra la API real (tiene cost
 
 ## Pendientes / ideas (solo si el dueño las pide)
 - Marca, nombre y paleta definitivos: `CONFIG.appName`, `index.html`, `manifest.webmanifest`, variables CSS e `icons/`.
-- Funciones posibles: agua, ayuno intermitente, peso y progreso con gráficos, código de barras (Open Food Facts), coach con IA.
+- Funciones posibles: coach con IA, escaneo de código de barras con cámara en iPhone (ZXing WASM), planes de varios días, micronutrientes.
 - Resumen semanal o historial.
 - Tests de interfaz automatizados (Playwright) dentro del repo.
 

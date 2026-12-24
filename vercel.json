@@ -1,7 +1,9 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
-    "api/analyze.mjs": { "maxDuration": 60 }
+    "api/analyze.mjs": { "maxDuration": 60 },
+    "api/plan.mjs": { "maxDuration": 60 },
+    "api/food.mjs": { "maxDuration": 15 }
   },
   "headers": [
     {

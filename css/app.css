@@ -285,3 +285,24 @@ textarea.input { min-height: 84px; resize: vertical; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* ---------- Agua, ayuno, progreso, plan (v1.3) ---------- */
+.tabbar { grid-template-columns: 1fr 1fr 76px 1fr 1fr; }
+.mini-btns { display: flex; gap: 6px; }
+.meter.water > i { background: #3d9be0; }
+.meter.fast > i { background: var(--fat); }
+.wchart { display: block; width: 100%; height: auto; margin-top: 10px; }
+.wchart .line { stroke: var(--accent); }
+.wchart .pt { fill: var(--accent); }
+.bars { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; margin-top: 12px; }
+.bar-col { display: grid; justify-items: center; gap: 4px; }
+.bar-track { position: relative; width: 70%; height: 110px; border-radius: 6px; background: var(--card-2); overflow: hidden; }
+.bar-track > i { position: absolute; left: 0; right: 0; bottom: 0; min-height: 2px; border-radius: 6px 6px 0 0; background: var(--accent); }
+.bar-col.over .bar-track > i { background: var(--danger); }
+.ing { margin: 10px 0 4px; padding-left: 20px; }
+.ing li { font-size: 14px; line-height: 1.5; }
+.checklist { list-style: none; padding: 0; margin: 8px 0 0; }
+.checklist label { display: flex; gap: 10px; align-items: center; padding: 9px 0; border-top: 1px solid var(--line); }
+.checklist input { width: 20px; height: 20px; flex: none; accent-color: var(--accent); }
+.checklist input:checked + span { text-decoration: line-through; color: var(--muted); }
+.add-btn { white-space: nowrap; flex: none; }

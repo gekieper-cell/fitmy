@@ -5,7 +5,10 @@ Esta versión reemplaza el proxy PHP por una **función de Vercel en Node.js** (
 
 ```
 index.html, css/, js/, icons/, sw.js, manifest.webmanifest  → app estática
-api/analyze.mjs   → función serverless (proxy hacia Claude)
+api/analyze.mjs   → función: estima comidas por foto o texto (Claude)
+api/plan.mjs      → función: plan de comidas del día + lista de compras (Claude)
+api/food.mjs      → función: producto por código de barras (Open Food Facts)
+api/_lib.mjs      → código compartido (no es una función)
 vercel.json       → cabeceras de seguridad y duración máxima de la función
 ```
 
@@ -32,7 +35,9 @@ npx vercel@latest --prod       # producción
 | `ALLOWED_ORIGINS` | No | Ej.: `https://bocado.rioplatense.com`. Si no la definís, se acepta solo el mismo dominio que sirve la app (incluye las URLs `*.vercel.app`) |
 | `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | Muy recomendado | Las crea Vercel solo al agregar Upstash Redis (también sirven `KV_REST_API_URL` / `KV_REST_API_TOKEN`) |
 | `RATE_LIMIT_REQUIRED` | No | `true` para rechazar análisis si Redis no está disponible (protección estricta de costos) |
-| `LIMIT_IP_10MIN` / `LIMIT_IP_DAY` / `LIMIT_GLOBAL_DAY` | No | 15 / 80 / 1000 por defecto |
+| `LIMIT_IP_10MIN` / `LIMIT_IP_DAY` / `LIMIT_GLOBAL_DAY` | No | Análisis de comidas: 15 / 80 / 1000 por defecto |
+| `LIMIT_PLAN_IP_10MIN` / `LIMIT_PLAN_IP_DAY` / `LIMIT_PLAN_GLOBAL_DAY` | No | Planes de comidas con IA: 3 / 10 / 200 por defecto |
+| `LIMIT_FOOD_IP_10MIN` / `LIMIT_FOOD_IP_DAY` / `LIMIT_FOOD_GLOBAL_DAY` | No | Búsquedas por código de barras: 60 / 400 / 5000 por defecto |
 | `IP_HASH_SALT` | No | Cadena aleatoria para el hash de IPs |
 
 Después de cambiar variables hay que **volver a desplegar** (Deployments → ⋯ → Redeploy).
