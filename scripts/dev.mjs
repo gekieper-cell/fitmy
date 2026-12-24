@@ -2,6 +2,7 @@
 // Uso:
 //   node scripts/dev.mjs                 → modo mock (sin clave): Claude y Redis simulados
 //   ANTHROPIC_API_KEY=sk-ant-... REAL=1 node scripts/dev.mjs   → llama a la API real de Claude
+//   AI_PROVIDER=gemini node scripts/dev.mjs  → modo mock simulando Gemini
 // Abrir http://localhost:3000
 import http from 'node:http';
 import fs from 'node:fs';
@@ -15,6 +16,8 @@ const MOCK = process.env.REAL !== '1';
 if (MOCK) {
   process.env.ANTHROPIC_API_KEY ||= 'sk-ant-mock-0000000000000000';
   process.env.ANTHROPIC_API_URL = `http://localhost:${PORT}/__mock/anthropic`;
+  process.env.GEMINI_API_KEY ||= 'gemini-mock-000000000000000000';
+  process.env.GEMINI_API_URL = `http://localhost:${PORT}/__mock/gemini`;
   process.env.UPSTASH_REDIS_REST_URL = `http://localhost:${PORT}/__mock/redis`;
   process.env.UPSTASH_REDIS_REST_TOKEN = 'mock-token';
   process.env.OFF_API_URL = `http://localhost:${PORT}/__mock/off`;
@@ -22,6 +25,19 @@ if (MOCK) {
 // file:// URL needed on Windows
 const load = (name) => import(pathToFileURL(path.join(ROOT, 'api', `${name}.mjs`)).href);
 const API = { analyze: await load('analyze'), food: await load('food'), plan: await load('plan'), body: await load('body') };
+
+function mockInput(name, hasImage) {
+  if (name === 'registrar_composicion') return {
+    fecha: '2026-12-24', peso_kg: 105.5, imc: 33.3, grasa_pct: 31.7, masa_grasa_kg: 33.4, masa_magra_kg: 72.1, masa_muscular_kg: 68.1,
+    agua_pct: 48, masa_osea_kg: 3.9, proteina_pct: 16, grasa_visceral: 18, metabolismo_basal_kcal: 1927, nota: '[MOCK] Lectura simulada.' };
+  if (name === 'plan_comidas') return MOCK_PLAN;
+  return {
+    items: hasImage
+      ? [{ nombre: 'Milanesa de carne', porcion: '1 unidad (180 g)', kcal: 430, proteina: 32, carbohidratos: 22, grasas: 23 },
+         { nombre: 'Puré de papas', porcion: '1 taza (200 g)', kcal: 210, proteina: 4, carbohidratos: 32, grasas: 8 }]
+      : [{ nombre: 'Empanada de carne', porcion: '2 unidades', kcal: 580, proteina: 22, carbohidratos: 56, grasas: 30 }],
+    confianza: 'media', nota: '[MOCK] Respuesta simulada para desarrollo.' };
+}
 
 const MOCK_PLAN = {
   comidas: [
@@ -57,24 +73,20 @@ http.createServer(async (req, res) => {
     }
     if (MOCK && url.pathname === '/__mock/anthropic') {
       const body = JSON.parse((await readBody(req)).toString());
-      if (body.tool_choice?.name === 'registrar_composicion') {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ content: [{ type: 'tool_use', name: 'registrar_composicion', input: {
-          fecha: '2026-12-24', peso_kg: 105.5, imc: 33.3, grasa_pct: 31.7, masa_grasa_kg: 33.4, masa_magra_kg: 72.1, masa_muscular_kg: 68.1,
-          agua_pct: 48, masa_osea_kg: 3.9, proteina_pct: 16, grasa_visceral: 18, metabolismo_basal_kcal: 1927, nota: '[MOCK] Lectura simulada.' } }] }));
-      }
-      if (body.tool_choice?.name === 'plan_comidas') {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        return res.end(JSON.stringify({ content: [{ type: 'tool_use', name: 'plan_comidas', input: MOCK_PLAN }] }));
-      }
+      const name = body.tool_choice?.name;
       const hasImage = body.messages?.[0]?.content?.some((c) => c.type === 'image');
       res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ content: [{ type: 'tool_use', name: 'registrar_comida', input: {
-        items: hasImage
-          ? [{ nombre: 'Milanesa de carne', porcion: '1 unidad (180 g)', kcal: 430, proteina: 32, carbohidratos: 22, grasas: 23 },
-             { nombre: 'Puré de papas', porcion: '1 taza (200 g)', kcal: 210, proteina: 4, carbohidratos: 32, grasas: 8 }]
-          : [{ nombre: 'Empanada de carne', porcion: '2 unidades', kcal: 580, proteina: 22, carbohidratos: 56, grasas: 30 }],
-        confianza: 'media', nota: '[MOCK] Respuesta simulada para desarrollo.' } }] }));
+      return res.end(JSON.stringify({ content: [{ type: 'tool_use', name, input: mockInput(name, hasImage) }] }));
+    }
+    const gem = MOCK && url.pathname.match(/^\/__mock\/gemini\/models\/([a-z0-9.-]+):generateContent$/);
+    if (gem) {
+      const body = JSON.parse((await readBody(req)).toString());
+      const decl = body.tools?.[0]?.functionDeclarations?.[0];
+      const ok = req.headers['x-goog-api-key'] && decl?.parameters?.type === 'OBJECT' && body.toolConfig?.functionCallingConfig?.mode === 'ANY' && body.systemInstruction?.parts?.[0]?.text;
+      if (!ok) { res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { status: 'INVALID_ARGUMENT' } })); }
+      const hasImage = body.contents?.[0]?.parts?.some((p) => p.inlineData);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ functionCall: { name: decl.name, args: mockInput(decl.name, hasImage) } }] } }] }));
     }
     // ---- Función ----
     const fn = url.pathname.match(/^\/api\/(analyze|food|plan|body)$/);

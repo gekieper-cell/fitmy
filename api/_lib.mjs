@@ -184,7 +184,7 @@ export const stripControl = (s) => s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\
 
 /* ---------------- API de Claude ---------------- */
 /** Llama a Claude forzando una herramienta. Devuelve { input } (lo que la IA pasó a la herramienta) o { error: Response }. */
-export async function callClaude({ system, tool, content, maxTokens, timeoutMs = 45000, label = 'análisis' }) {
+async function callAnthropic({ system, tool, content, maxTokens, timeoutMs = 45000, label = 'análisis' }) {
   const apiKey = env('ANTHROPIC_API_KEY');
   let res;
   try {
@@ -223,9 +223,87 @@ export async function callClaude({ system, tool, content, maxTokens, timeoutMs =
   return { input: block.input };
 }
 
+/** Proveedor de IA: AI_PROVIDER ('claude' | 'gemini'); si no está, Claude cuando hay clave de Anthropic, si no Gemini. */
+export function aiProvider() {
+  const p = env('AI_PROVIDER').toLowerCase();
+  if (p === 'gemini' || p === 'claude') return p;
+  return env('ANTHROPIC_API_KEY').length >= 20 ? 'claude' : 'gemini';
+}
+
+/** Llama al proveedor configurado forzando la herramienta `tool`. Devuelve { input } o { error: Response }. */
+export function callAI(opts) {
+  return aiProvider() === 'gemini' ? callGemini(opts) : callAnthropic(opts);
+}
+
+/** JSON Schema de las herramientas → Schema de Gemini: tipos en mayúscula, `nullable` en lugar de ["x","null"], solo campos documentados. */
+export function toGeminiSchema(s) {
+  if (!s || typeof s !== 'object') return s;
+  const types = Array.isArray(s.type) ? s.type : [s.type];
+  const main = types.find((t) => t && t !== 'null') || 'string';
+  const out = { type: String(main).toUpperCase() };
+  if (types.includes('null')) out.nullable = true;
+  if (typeof s.description === 'string') out.description = s.description;
+  if (Array.isArray(s.enum)) out.enum = s.enum.map(String);
+  if (s.items) out.items = toGeminiSchema(s.items);
+  if (s.properties) out.properties = Object.fromEntries(Object.entries(s.properties).map(([k, v]) => [k, toGeminiSchema(v)]));
+  if (Array.isArray(s.required)) out.required = s.required;
+  return out;
+}
+
+async function callGemini({ system, tool, content, maxTokens, timeoutMs = 45000, label = 'análisis' }) {
+  const model = env('GEMINI_MODEL', 'gemini-3.8-flash');
+  if (!/^[a-z0-9.-]{3,64}$/.test(model)) return { error: fail(500, 'El servicio no está configurado.') };
+  const parts = content.map((c) => (c.type === 'image'
+    ? { inlineData: { mimeType: c.source.media_type, data: c.source.data } }
+    : { text: c.text }));
+  let res;
+  try {
+    // La clave va en cabecera (no en la URL) para que no quede en registros de URLs.
+    res = await fetch(`${env('GEMINI_API_URL', 'https://generativelanguage.googleapis.com/v1beta')}/models/${model}:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': env('GEMINI_API_KEY') },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: system }] },
+        contents: [{ role: 'user', parts }],
+        tools: [{ functionDeclarations: [{ name: tool.name, description: tool.description, parameters: toGeminiSchema(tool.input_schema) }] }],
+        toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: [tool.name] } },
+        // El razonamiento cuenta dentro de maxOutputTokens: nivel bajo y margen extra.
+        generationConfig: { maxOutputTokens: maxTokens + 4096, thinkingConfig: { thinkingLevel: 'LOW' } },
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (e) {
+    console.error('[bocado] Error de conexión con Gemini:', e?.name || 'desconocido');
+    return { error: fail(502, `No se pudo contactar al servicio de ${label}. Probá de nuevo.`) };
+  }
+  let data = null;
+  try { data = await res.json(); } catch { /* respuesta no JSON */ }
+  if (res.status !== 200) {
+    // Se registra solo el estado, nunca la clave ni el contenido del usuario.
+    const type = String(data?.error?.status || 'desconocido').replace(/[^A-Z_]/g, '');
+    console.error(`[bocado] Gemini respondió ${res.status} (${type})`);
+    if (res.status === 429) return { error: fail(503, 'Se alcanzó el límite gratuito de la IA por ahora. Probá más tarde.') };
+    if (res.status === 503) return { error: fail(503, `El servicio de ${label} está saturado. Probá en un minuto.`) };
+    if (res.status === 400) return { error: fail(422, `No se pudo completar el ${label}. Probá de nuevo.`) };
+    return { error: fail(502, `El servicio de ${label} falló. Probá de nuevo.`) };
+  }
+  if (data?.promptFeedback?.blockReason) {
+    console.error(`[bocado] Gemini bloqueó el pedido (${String(data.promptFeedback.blockReason).replace(/[^A-Z_]/g, '')})`);
+    return { error: fail(422, `No se pudo completar el ${label} con ese contenido.`) };
+  }
+  const cand = Array.isArray(data?.candidates) ? data.candidates[0] : null;
+  const call = Array.isArray(cand?.content?.parts) ? cand.content.parts.find((p) => p?.functionCall?.name === tool.name) : null;
+  if (!call?.functionCall?.args || typeof call.functionCall.args !== 'object') {
+    console.error(`[bocado] Gemini sin functionCall (${String(cand?.finishReason || 'desconocido').replace(/[^A-Z_]/g, '')})`);
+    return { error: fail(502, 'La respuesta no fue válida. Probá de nuevo.') };
+  }
+  return { input: call.functionCall.args };
+}
+
 /** Clave de API presente; si falta, Response 500. Va después del control de origen para no revelar la configuración a otros sitios. */
 export function requireApiKey() {
-  if (env('ANTHROPIC_API_KEY').length >= 20) return null;
-  console.error('[bocado] Falta ANTHROPIC_API_KEY');
+  const name = aiProvider() === 'gemini' ? 'GEMINI_API_KEY' : 'ANTHROPIC_API_KEY';
+  if (env(name).length >= 20) return null;
+  console.error(`[bocado] Falta ${name}`);
   return fail(500, 'El servicio no está configurado.');
 }

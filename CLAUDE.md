@@ -94,7 +94,7 @@ Las tres funciones usan `api/_lib.mjs` (Vercel no publica como función los arch
 - **API de Claude**: `POST https://api.anthropic.com/v1/messages` con las cabeceras `x-api-key` y `anthropic-version: 2023-06-01`. El modelo se define en `ANTHROPIC_MODEL` y por defecto es `claude-sonnet-5-5` (`claude-haiku-5-5` es más barato). Verificá los IDs vigentes en la documentación antes de cambiarlos.
 
 **Variables de entorno**:
-- **Obligatoria**: `ANTHROPIC_API_KEY`.
+- **Obligatoria**: `ANTHROPIC_API_KEY` o `GEMINI_API_KEY` (pedido del dueño 24/12/2026: opción gratis). `AI_PROVIDER` elige (`claude`|`gemini`); por defecto Claude si hay su clave. `GEMINI_MODEL` (por defecto `gemini-3.8-flash`, verificado en la doc oficial de Google AI Studio). `_lib.mjs` → `callAI` traduce la herramienta a `functionDeclarations` + `toolConfig.functionCallingConfig.mode: ANY`; la clave va en cabecera `x-goog-api-key`. Plan gratis de Gemini: Google puede usar el contenido y revisarlo personas; el dueño lo aceptó.
 - **Opcionales**: `ANTHROPIC_MODEL`, `ALLOWED_ORIGINS`, `UPSTASH_REDIS_REST_URL` y `UPSTASH_REDIS_REST_TOKEN` (o `KV_REST_API_URL` y `KV_REST_API_TOKEN`), `RATE_LIMIT_REQUIRED`, `LIMIT_IP_10MIN`, `LIMIT_IP_DAY`, `LIMIT_GLOBAL_DAY`, `LIMIT_FOOD_IP_10MIN`, `LIMIT_FOOD_IP_DAY`, `LIMIT_FOOD_GLOBAL_DAY`, `LIMIT_PLAN_IP_10MIN`, `LIMIT_PLAN_IP_DAY`, `LIMIT_PLAN_GLOBAL_DAY`, `LIMIT_BODY_IP_10MIN`, `LIMIT_BODY_IP_DAY`, `LIMIT_BODY_GLOBAL_DAY`, `LIMIT_COCINA_IP_10MIN`, `LIMIT_COCINA_IP_DAY`, `LIMIT_COCINA_GLOBAL_DAY`, `IP_HASH_SALT`.
 - **Solo para pruebas**: `ANTHROPIC_API_URL` y `OFF_API_URL`. No configurarlas en producción.
 

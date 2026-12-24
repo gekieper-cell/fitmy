@@ -9,7 +9,7 @@
  * Respuesta: { comidas: [{ momento, nombre, ingredientes[], preparacion, kcal, proteina, carbohidratos, grasas }], lista_compras: [], nota }
  * Variables opcionales: LIMIT_PLAN_IP_10MIN (3), LIMIT_PLAN_IP_DAY (10), LIMIT_PLAN_GLOBAL_DAY (200).
  */
-import { intEnv, fail, decodeImage, json, methodNotAllowed, originAllowed, readJson, limitOrFail, cleanStr, cleanNum, escapeTags, stripControl, callClaude, requireApiKey } from './_lib.mjs';
+import { intEnv, fail, decodeImage, json, methodNotAllowed, originAllowed, readJson, limitOrFail, cleanStr, cleanNum, escapeTags, stripControl, callAI, requireApiKey } from './_lib.mjs';
 
 const MOMENTOS = ['desayuno', 'almuerzo', 'merienda', 'cena', 'snack'];
 const SLOTS = { 3: ['desayuno', 'almuerzo', 'cena'], 4: ['desayuno', 'almuerzo', 'merienda', 'cena'], 5: ['desayuno', 'almuerzo', 'merienda', 'cena', 'snack'] };
@@ -124,7 +124,7 @@ export async function POST(request) {
   if (pref) prompt += `\n<preferencias_usuario>${escapeTags(pref)}</preferencias_usuario>`;
   content.push({ type: 'text', text: prompt });
 
-  const r = await callClaude({ system: heladera ? SYSTEM_HELADERA : SYSTEM, tool: TOOL, content, maxTokens: 3000, timeoutMs: 55000, label: 'planes' });
+  const r = await callAI({ system: heladera ? SYSTEM_HELADERA : SYSTEM, tool: TOOL, content, maxTokens: 3000, timeoutMs: 55000, label: 'planes' });
   if (r.error) return r.error;
   const out = r.input;
 

@@ -14,7 +14,7 @@
  *
  * Las imágenes no se guardan ni se registran.
  */
-import { intEnv, fail, decodeImage, json, methodNotAllowed, originAllowed, readJson, limitOrFail, cleanStr, cleanNum, escapeTags, stripControl, callClaude, requireApiKey } from './_lib.mjs';
+import { intEnv, fail, decodeImage, json, methodNotAllowed, originAllowed, readJson, limitOrFail, cleanStr, cleanNum, escapeTags, stripControl, callAI, requireApiKey } from './_lib.mjs';
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;   // Vercel corta en 4,5 MB; las fotos de la app pesan mucho menos
 const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
@@ -104,7 +104,7 @@ export async function POST(request) {
   if (text) prompt += `\n<detalle_usuario>${escapeTags(text)}</detalle_usuario>`;
   content.push({ type: 'text', text: prompt });
 
-  const r = await callClaude({ system: SYSTEM, tool: TOOL, content, maxTokens: 1200, label: 'análisis' });
+  const r = await callAI({ system: SYSTEM, tool: TOOL, content, maxTokens: 1200, label: 'análisis' });
   if (r.error) return r.error;
   const out = r.input;
 

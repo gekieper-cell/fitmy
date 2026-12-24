@@ -31,7 +31,10 @@ npx vercel@latest --prod       # producción
 ## Variables de entorno (Project → Settings → Environment Variables)
 | Variable | Obligatoria | Valor |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | Sí | Tu clave de https://console.anthropic.com (mejor una exclusiva para Bocado, marcada como **Sensitive**) |
+| `ANTHROPIC_API_KEY` | Una de las dos | Clave de https://console.anthropic.com (paga; los datos no se usan para entrenar). Marcar **Sensitive** |
+| `GEMINI_API_KEY` | Una de las dos | Clave gratis de https://aistudio.google.com (Get API key). Marcar **Sensitive**. **Ojo:** en el plan gratis Google puede usar lo que se envía (capturas, fotos, comidas) para mejorar sus productos y puede ser leído por personas |
+| `AI_PROVIDER` | No | `claude` o `gemini`. Si no está: Claude cuando hay `ANTHROPIC_API_KEY`, si no Gemini |
+| `GEMINI_MODEL` | No | `gemini-3.8-flash` (por defecto). Usa `thinkingLevel: LOW`, así que debe ser un modelo Gemini 3 o posterior |
 | `ANTHROPIC_MODEL` | No | `claude-sonnet-5-5` (por defecto) o `claude-haiku-5-5` (más barato) |
 | `ALLOWED_ORIGINS` | No | Ej.: `https://bocado.rioplatense.com`. Si no la definís, se acepta solo el mismo dominio que sirve la app (incluye las URLs `*.vercel.app`) |
 | `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | Muy recomendado | Las crea Vercel solo al agregar Upstash Redis (también sirven `KV_REST_API_URL` / `KV_REST_API_TOKEN`) |

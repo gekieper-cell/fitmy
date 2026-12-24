@@ -6,7 +6,7 @@
  *     masa_osea_kg, proteina_pct, grasa_visceral, metabolismo_basal_kcal, nota }  (cada número puede ser null)
  * Variables opcionales: LIMIT_BODY_IP_10MIN (5), LIMIT_BODY_IP_DAY (20), LIMIT_BODY_GLOBAL_DAY (300).
  */
-import { intEnv, fail, json, methodNotAllowed, originAllowed, readJson, limitOrFail, cleanStr, decodeImage, callClaude, requireApiKey } from './_lib.mjs';
+import { intEnv, fail, json, methodNotAllowed, originAllowed, readJson, limitOrFail, cleanStr, decodeImage, callAI, requireApiKey } from './_lib.mjs';
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_TILE_BYTES = 1.5 * 1024 * 1024;
@@ -82,7 +82,7 @@ export async function POST(request) {
   });
   if (limited) return limited;
 
-  const r = await callClaude({ system: SYSTEM, tool: TOOL, content, maxTokens: 600, label: 'lectura' });
+  const r = await callAI({ system: SYSTEM, tool: TOOL, content, maxTokens: 600, label: 'lectura' });
   if (r.error) return r.error;
   const out = r.input;
 
