@@ -659,7 +659,8 @@
           h('div', null, h('b', { text: fmt(tg.f) }), h('span', { class: 'small muted' }, h('i', { class: 'dot f' }), 'grasa')))),
       h('div', { class: 'section-lbl', text: 'Perfil y metas' }),
       h('div', { class: 'list' },
-        row('Editar perfil', { sub: `${goal.label} peso · ${fmt(p.weight)} kg · ${act.label}`, onclick: openProfileSheet }),
+        row('Editar perfil', { sub: `${goal.label} peso · ${fmt(p.weight)} kg · ${act.label}`, onclick: () => openProfileSheet() }),
+        row('Pegar peso de Apple Salud', { sub: 'Usa el peso que copió tu Atajo de iOS', onclick: pasteWeight }),
         row('Ajustar metas a mano', { sub: 'Calorías y macros personalizados', onclick: openTargetsSheet }),
         tg.manual ? row('Volver a la meta calculada', { onclick: () => { state.targets = calcTargets(p); save(); render(); toast('Meta recalculada'); } }) : null),
       h('div', { class: 'section-lbl', text: 'Tus datos' }),
@@ -678,8 +679,25 @@
       !storageOk ? h('p', { class: 'small center', style: { color: 'var(--danger)' }, text: 'Atención: este navegador no está guardando datos (¿navegación privada?).' }) : null);
   }
 
-  function openProfileSheet() {
-    openSheet('Editar perfil', profileForm(state.profile, (profile) => {
+  /** Peso en kg desde un texto como "80,4 kg", "80.4" o "176 lb". Fuera de 30–300 kg → null. */
+  function parseWeight(text) {
+    const m = String(text || '').match(/\d{2,3}(?:[.,]\d+)?/);
+    const lb = /\b(lb|lbs|libras?)\b/i.test(text) ? 0.45359237 : 1;
+    const w = m ? Math.round(parseFloat(m[0].replace(',', '.')) * lb * 10) / 10 : NaN;
+    return w >= 30 && w <= 300 ? w : null;
+  }
+
+  /** Lee el peso que dejó un Atajo de iOS en el portapapeles y abre el perfil para revisarlo antes de guardar. */
+  async function pasteWeight() {
+    let w = null;
+    try { w = parseWeight(await navigator.clipboard.readText()); } catch (_) { /* sin permiso o sin API */ }
+    if (w === null) { toast('No encontré un peso válido en el portapapeles. Corré el Atajo y probá de nuevo.'); return; }
+    openProfileSheet({ ...state.profile, weight: w });
+    toast(`Peso de Salud: ${String(w).replace('.', ',')} kg. Revisá y guardá.`);
+  }
+
+  function openProfileSheet(initial) {
+    openSheet('Editar perfil', profileForm(initial || state.profile, (profile) => {
       state.profile = profile;
       state.targets = calcTargets(profile);
       save(); closeSheet(); toast('Perfil y meta actualizados');

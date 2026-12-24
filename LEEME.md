@@ -60,5 +60,17 @@ Abrí la URL en Safari del iPhone → completá el perfil → sacale una foto a 
 Para instalarla: **Compartir → Agregar a inicio**.
 Los errores de la función se ven en Vercel → Project → **Logs**. Nunca se registran claves ni imágenes.
 
+## Peso desde Apple Salud (Atajo de iOS)
+Una web no puede leer Apple Salud. El puente es un Atajo que copia tu último peso al portapapeles:
+1. Si tenés balanza Xiaomi, en **Mi Fitness** o **Zepp Life** activá la escritura de peso en Apple Salud.
+2. En la app **Atajos**, creá un atajo nuevo con estas acciones:
+   - **Buscar muestras de salud**: tipo *Peso*, ordenar por *Fecha de inicio* (más reciente primero), límite *1*.
+   - **Copiar al portapapeles** (el resultado de la acción anterior).
+3. Corré el atajo, abrí la app y en **Ajustes** tocá **Pegar peso de Apple Salud**. iOS te pide permiso para pegar.
+4. Se abre el perfil con el peso nuevo: revisalo y tocá **Guardar**. La meta se recalcula.
+
+Acepta textos como `80,4 kg`, `80.4` o `176 lb` (convierte libras a kg). Fuera de 30–300 kg lo rechaza.
+El peso no pasa por el servidor: queda solo en el dispositivo.
+
 ## Actualizar
 Al cambiar archivos de la app, subí `VERSION` en `sw.js` para que los teléfonos descarguen la versión nueva.
